@@ -1,4 +1,15 @@
-"""Leave-one-out fold construction for encoding experiments."""
+"""Leave-one-out fold construction for encoding experiments.
+
+Names used from 2026-11 on (the Schira scripts use these; the old letters stay for the flatten-ridge runs):
+
+* **leave-stimulus-out** (old Protocol B): every trial of the held-out ``stimulus_id`` is test, at every
+  position and session; no trial of that stimulus is in train/val. ``build_protocol_b_folds``.
+* **leave-location-out**: one stimulus at one position is test; the same stimulus at its *other* positions stays
+  in training. Only stimuli shown at two or more positions get folds (today: the letters, 3 positions on
+  201118a/c/d). ``build_leave_location_out_folds``.
+* Old Protocol A (leave one session-condition out; the same stimulus at the same position on other days stays in
+  training) and Protocol C (B with one test session) are kept for the old runs only.
+"""
 
 from __future__ import annotations
 
@@ -375,6 +386,48 @@ def build_protocol_a_folds(
                 n_test=int((fold_df["loo_split"] == "test").sum()),
                 leakage_ok=ok,
                 notes=note,
+            )
+            folds.append((spec, fold_df))
+    return folds
+
+
+def build_leave_location_out_folds(
+    pairs: pd.DataFrame,
+    heldout_ids: list[str],
+    *,
+    val_fraction: float = 0.2,
+    seed: int = 17,
+) -> list[tuple[FoldSpec, pd.DataFrame]]:
+    """Leave-location-out: test = one stimulus at one position; its other positions stay in training."""
+    df = attach_stimulus_ids(pairs)
+    pos = df["pos_x_deg"].astype(float).round(3).astype(str) + "_" + df["pos_y_deg"].astype(float).round(3).astype(str)
+    folds: list[tuple[FoldSpec, pd.DataFrame]] = []
+    for i, sid in enumerate(heldout_ids):
+        is_sid = df["stimulus_id"] == sid
+        positions = sorted(pos[is_sid].unique())
+        if len(positions) < 2:
+            continue
+        for j, p in enumerate(positions):
+            is_test = is_sid & (pos == p)
+            test = df[is_test].copy()
+            train, val = _inner_train_val_split(df[~is_test].copy(), val_fraction=val_fraction, seed=seed + i + j)
+            fold_df = _assign_loo_split(train, val, test)
+            px, py = p.split("_")
+            rem = fold_df[fold_df["loo_split"].isin(["train", "val"])]
+            rem_pos = rem["pos_x_deg"].astype(float).round(3).astype(str) + "_" + rem["pos_y_deg"].astype(float).round(3).astype(str)
+            leak = int(((rem["stimulus_id"] == sid) & (rem_pos == p)).sum())
+            n_other = int((rem["stimulus_id"] == sid).sum())
+            spec = FoldSpec(
+                protocol="location",  # type: ignore[arg-type]
+                fold_id=f"location__{sid}__x{px}_y{py}",
+                heldout_stimulus_id=sid,
+                heldout_date=",".join(sorted(test["date"].astype(str).unique())),
+                heldout_condition=",".join(sorted(test["condition"].astype(str).unique())),
+                n_train=int((fold_df["loo_split"] == "train").sum()),
+                n_val=int((fold_df["loo_split"] == "val").sum()),
+                n_test=int(len(test)),
+                leakage_ok=leak == 0,
+                notes=f"same stimulus at other positions in train/val: {n_other} trials",
             )
             folds.append((spec, fold_df))
     return folds

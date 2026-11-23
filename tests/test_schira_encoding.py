@@ -181,11 +181,45 @@ def test_loo_dir_helpers_share_protocol_leaf(tmp_path):
         feature_layer="block1_prepool",
         schira_set="100718",
         anchor_session="100718a",
-        protocol="B",
+        protocol="stimulus",
         loss_roi="noise_ceiling_hull",
     )
     local = local_ridge_loo_dir(tmp_path, "gandalf", **kwargs)
     glob = global_channel_ridge_loo_dir(tmp_path, "gandalf", **kwargs)
-    assert local.name == glob.name == "protocol_B_noise_ceiling_hull"
-    assert glob.parent.name == "global_channel_ridge"
-    assert local.parent.name == "set-100718__anchor-100718a"
+    assert glob.name == "leave_stimulus_out" and local.name == "local_ridge_leave_stimulus_out"
+    assert glob.parent == local.parent == tmp_path / "vgg16_imagenet_block1_prepool__anchor-100718a"
+
+
+def test_non_default_schira_values_get_their_own_folders(tmp_path):
+    from src.schira_encoding.schema import global_channel_letters_dir, global_channel_ridge_loo_dir, warped_feature_dir
+
+    kw = dict(model_slug="vgg16_imagenet", feature_layer="block2", anchor_session="100718a")
+    assert warped_feature_dir(tmp_path, "gandalf", schira_set="revised_100718", **kw).name == \
+        "vgg16_imagenet_block2__anchor-100718a"
+    assert warped_feature_dir(tmp_path, "gandalf", schira_set="revised_100718__fit_201118", **kw).name == \
+        "vgg16_imagenet_block2__anchor-100718a__schira-fit_201118"
+    loo = global_channel_ridge_loo_dir(tmp_path, "gandalf", "win_0035_0046", "vgg16_imagenet", "block2",
+                                       schira_set="revised_100718__fit_201118", anchor_session="100718a",
+                                       protocol="stimulus", loss_roi="noise_ceiling_hull")
+    assert loo.relative_to(tmp_path).as_posix() == \
+        "vgg16_imagenet_block2__anchor-100718a__schira-fit_201118/leave_stimulus_out"
+    let = global_channel_letters_dir(tmp_path, "gandalf", "win_0035_0046", "vgg16_imagenet", "block2",
+                                     anchor_session="100718a", test_session="201118d", schira_set="revised_100718")
+    assert let.relative_to(tmp_path).as_posix() == "vgg16_imagenet_block2__anchor-100718a/leave_all_letters_out_201118d"
+
+
+def test_stimulus_footprint_finds_a_small_point_on_any_background(tmp_path):
+    from PIL import Image
+
+    from src.schira_encoding.report import stimulus_footprint
+
+    cfg = RenderConfig(canvas_size=210, pixels_per_deg=35.0, quadrant_extent_deg=6.0)
+    lut = build_schira_lut(geometry=_geometry(), anchor_session="100718a", spatial_size=(100, 100),
+                           render_cfg=cfg, input_size=224)
+    img = np.full((210, 210, 3), 186, np.uint8)                   # contrast-series background, not 128
+    img[25:27, 35:37] = 182                                      # 0.05 deg point at (1.0, -0.74) deg, low contrast
+    p = tmp_path / "point.png"
+    Image.fromarray(img).save(p)
+    core = stimulus_footprint([str(p)], lut, tmp_path, spread_px=0)
+    assert 1 <= core.sum() <= 12
+    assert core.sum() < stimulus_footprint([str(p)], lut, tmp_path, spread_px=3).sum()

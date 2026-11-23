@@ -25,17 +25,11 @@ import pandas as pd
 import yaml
 
 from src.DL_features.schema import model_slug
-from src.encoding.ridge_plotting import plot_reconstruction_grid
 from src.encoding.schema import encoding_pairs_manifest_path
 from src.evaluation.loss_roi import parse_loss_roi_arg, resolve_loss_roi
-from src.evaluation.mask import apply_mask_nan, masked_map_summary, masked_pearson_r
+from src.evaluation.mask import masked_map_summary, masked_pearson_r
 from src.evaluation.pixel_correlation import (
     pixel_correlation_across_trials,
-)
-from src.evaluation.plotting import (
-    plot_pixel_correlation_heatmap,
-    plot_pixel_mean_maps,
-    shared_orig_recon_residual_clims,
 )
 from src.paths import project_root, resolve_data_path
 from src.plotting_colormaps import register_mapgeog
@@ -45,7 +39,8 @@ from src.schira_encoding.global_channel_model import (
 )
 from src.schira_encoding.io import build_schira_xy, resolve_output_root
 from src.schira_encoding.lut import SchiraLUT
-from src.schira_encoding.schema import lut_path
+from src.schira_encoding.report import make_run_report
+from src.schira_encoding.schema import global_channel_letters_dir, lut_path
 from src.stimuli.identity import attach_stimulus_ids
 
 
@@ -179,16 +174,9 @@ def main() -> None:
     if train_roi is not None:
         fit_mask &= np.asarray(train_roi, dtype=bool)
 
-    out_dir = (
-        out_root
-        / monkey
-        / "loo"
-        / window_id
-        / slug
-        / layer
-        / f"set-{schira_set}__anchor-{anchor}"
-        / "global_channel_ridge"
-        / f"letters_eval_{test_session}_no_letter_train"
+    out_dir = global_channel_letters_dir(
+        out_root, monkey, window_id, slug, layer, anchor_session=anchor, test_session=test_session, schira_set=schira_set,
+        loss_roi=loss_roi_raw,
     )
     metrics_path = out_dir / "metrics.json"
     if metrics_path.is_file() and not args.overwrite:
@@ -257,66 +245,7 @@ def main() -> None:
     r_med = float(np.nanmedian(rs))
     print(f"Trial-wise masked r: mean={r_mean:.3f} median={r_med:.3f}", flush=True)
 
-    # Per-stimulus fold means + trial r
-    per_stim_rows = []
-    samples = []
     stim_ids = sorted(test_df["stimulus_id"].astype(str).unique())
-    for sid_s in stim_ids:
-        mask_rows = test_df["stimulus_id"].astype(str).to_numpy() == sid_s
-        o_mean = np.nanmean(y_te[mask_rows], axis=0).astype(np.float32)
-        r_mean_map = np.nanmean(y_hat[mask_rows], axis=0).astype(np.float32)
-        rs_s = [rs[i] for i, m in enumerate(mask_rows) if m]
-        per_stim_rows.append(
-            {
-                "stimulus_id": sid_s,
-                "n_trials": int(mask_rows.sum()),
-                "r_mean_masked": float(np.nanmean(rs_s)),
-                "r_median_masked": float(np.nanmedian(rs_s)),
-            }
-        )
-        samples.append(
-            (
-                {
-                    "date": test_session,
-                    "condition": sid_s,
-                    "stimulus_label": sid_s,
-                    "shape_type": "letter",
-                    "trial_global_id": 0,
-                    "split": "letter_test_mean",
-                    "trial_dataset": "",
-                },
-                apply_mask_nan(o_mean, result.valid),
-                apply_mask_nan(r_mean_map, result.valid),
-            )
-        )
-
-    plot_reconstruction_grid(
-        samples,
-        out_dir / "all_letters_orig_recon.png",
-        title=(
-            f"Global channel ridge · letters {test_session} "
-            f"(train=non-letters only)\n{slug}/{layer} · {window_id}"
-        ),
-    )
-
-    mean_o = np.nanmean(y_te, axis=0).astype(np.float32)
-    mean_r = np.nanmean(y_hat, axis=0).astype(np.float32)
-    mean_d = (mean_r - mean_o).astype(np.float32)
-    (vmin, vmax), (rvmin, rvmax) = shared_orig_recon_residual_clims(
-        [apply_mask_nan(mean_o, result.valid)],
-        [apply_mask_nan(mean_r, result.valid)],
-    )
-    plot_pixel_mean_maps(
-        apply_mask_nan(mean_o, result.valid),
-        apply_mask_nan(mean_r, result.valid),
-        apply_mask_nan(mean_d, result.valid),
-        out_dir / "sanity_orig_recon_residual.png",
-        title=f"Letters {test_session} · pooled mean · global_channel_ridge",
-        vmin=vmin,
-        vmax=vmax,
-        residual_vmin=rvmin,
-        residual_vmax=rvmax,
-    )
 
     # Pixel-r (encoding) vs odd/even OE (per-stimulus half-means stacked)
     enc_r = pixel_correlation_across_trials(y_te, y_hat)
@@ -346,26 +275,6 @@ def main() -> None:
         flush=True,
     )
 
-    plot_pixel_correlation_heatmap(
-        apply_mask_nan(enc_r, hull),
-        out_dir / "encoding_pixel_r.png",
-        title=f"Encoding pixel-r · letters {test_session}",
-        vmin=-1.0,
-        vmax=1.0,
-    )
-    plot_pixel_correlation_heatmap(
-        apply_mask_nan(oe_r_map, hull),
-        out_dir / "oe_pixel_r.png",
-        title=f"Odd/even pixel-r · letters {test_session}",
-        vmin=-1.0,
-        vmax=1.0,
-    )
-
-    pd.DataFrame(per_stim_rows).to_csv(out_dir / "per_stimulus_r.csv", index=False)
-    np.save(out_dir / "weights.npy", result.weights)
-    np.save(out_dir / "valid.npy", result.valid)
-    np.save(out_dir / "fold_mean_orig.npy", mean_o)
-    np.save(out_dir / "fold_mean_recon.npy", mean_r)
     joblib.dump(result, out_dir / "global_channel_ridge.joblib")
 
     metrics = {
@@ -397,6 +306,7 @@ def main() -> None:
     metrics_path.write_text(json.dumps(metrics, indent=2) + "\n")
     (out_dir / "params.yaml").write_text(yaml.safe_dump(metrics, sort_keys=False))
     print(f"Wrote {out_dir}")
+    make_run_report(out_dir, args.config if args.config.is_absolute() else repo / args.config, repo)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ max_ecc_deg: null
 
 paths:
   # Models, LUT, warped features, plots — keep under experiments (not Data/).
-  schira_encoding_root: experiments/schira_encoding
+  schira_encoding_root: experiments/schira_and_reg_revised
   dl_features_stimuli_root: Data/VSD_Encoder_01/DL_features_stimuli
   encoding_pairs_root: Data/VSD_Encoder_01/encoding_pairs
   # Per-anchor registrations stay in Data.

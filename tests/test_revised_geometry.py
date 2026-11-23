@@ -33,7 +33,8 @@ def _anchors(day):
 
 
 def test_config_is_the_joint_fit():
-    m = yaml.safe_load(CFG.read_text())["model"]
+    cfg = yaml.safe_load(CFG.read_text())
+    m = cfg["models"][cfg["default_model"]]
     assert (m["a"], m["alpha_thesis"], m["r"], m["k"]) == (1.43, 1.50, 0.539, 1.0)
     assert G.JOINT_FIT == dict(a=1.43, alpha_thesis=1.50, r=0.539)       # the dashboard's "Our joint fit"
     assert (m["sech_ecc_k"], m["sech_amp"]) == (0.76, 0.1821)
@@ -72,3 +73,11 @@ def test_lut_points_back_to_the_stimulus():
     np.testing.assert_allclose(rows, rr, atol=1e-6); np.testing.assert_allclose(cols, cc, atol=1e-6)
     np.testing.assert_allclose(lut.stim_col[rr, cc], 35.0 * lut.x_deg[rr, cc])
     np.testing.assert_allclose(lut.stim_row[rr, cc], -35.0 * lut.y_deg[rr, cc])
+
+
+def test_model_selection():
+    default = load_revised_geometry(CFG, "revised_100718")
+    other = load_revised_geometry(CFG, "revised_100718__fit_201118")
+    assert (default.a, default.alpha_thesis, default.r) == (1.43, 1.50, 0.539)
+    assert (other.a, other.alpha_thesis, other.r) == (1.12, 1.54, 0.536)
+    assert other.anchor_cam == default.anchor_cam                    # same day, same camera anchors

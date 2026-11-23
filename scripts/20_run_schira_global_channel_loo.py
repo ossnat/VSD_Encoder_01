@@ -11,7 +11,7 @@ Example::
     scripts/py scripts/20_run_schira_global_channel_loo.py \\
       --model-config configs/models/vgg16.yaml \\
       --feature-layer block1_prepool \\
-      --protocol B \\
+      --protocol stimulus \\
       --heldout experiments/loo_encoding/heldout_non_letters.yaml
 """
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,12 +29,11 @@ import pandas as pd
 import yaml
 
 from src.DL_features.schema import model_slug
-from src.encoding.ridge_plotting import plot_reconstruction_grid
 from src.encoding.schema import encoding_pairs_manifest_path
 from src.evaluation.loss_roi import parse_loss_roi_arg, resolve_loss_roi
-from src.evaluation.mask import apply_mask_nan, masked_pearson_r
-from src.evaluation.plotting import plot_pixel_mean_maps, shared_orig_recon_residual_clims
+from src.evaluation.mask import masked_pearson_r
 from src.loo.folds import (
+    build_leave_location_out_folds,
     build_protocol_a_folds,
     build_protocol_b_folds,
     build_protocol_c_folds,
@@ -52,9 +51,9 @@ from src.schira_encoding.global_channel_model import (
 from src.schira_encoding.io import (
     build_schira_xy,
     resolve_output_root,
-    stimulus_label,
 )
 from src.schira_encoding.lut import SchiraLUT
+from src.schira_encoding.report import make_run_report
 from src.schira_encoding.schema import global_channel_ridge_loo_dir, lut_path
 from src.stimuli.identity import attach_stimulus_ids
 
@@ -78,7 +77,8 @@ def main() -> None:
     p.add_argument("--model-config", type=Path, required=True)
     p.add_argument("--window-config", type=Path, default=None)
     p.add_argument("--feature-layer", type=str, default=None)
-    p.add_argument("--protocol", choices=["A", "B", "C"], default="B")
+    p.add_argument("--protocol", choices=["stimulus", "location", "A", "B", "C"], default="stimulus",
+                   help="stimulus = leave-stimulus-out (old B); location = leave-location-out; A/C: old runs only")
     p.add_argument("--heldout", type=Path, default=repo / HELDOUT_DEFAULT)
     p.add_argument("--date-prefix", type=str, default=None)
     p.add_argument("--stimuli", type=str, nargs="*", default=None)
@@ -107,7 +107,8 @@ def main() -> None:
     input_size = int(merged.get("input_size", model_cfg.get("input_size", 224)))
     layer = str(args.feature_layer or model_cfg.get("feature_layer", "block1_prepool"))
     slug = model_slug(model_cfg)
-    protocol = str(args.protocol).upper()
+    protocol = {"b": "stimulus"}.get(str(args.protocol).lower(), str(args.protocol))
+    protocol = protocol if protocol in {"stimulus", "location"} else protocol.upper()
 
     stimuli_cfg = _load_yaml(
         repo / str(merged.get("stimuli_config", "configs/stimuli/default.yaml"))
@@ -155,16 +156,21 @@ def main() -> None:
     if not heldout_ids:
         raise RuntimeError(f"No held-out stimulus_ids in pairs. available={available}")
 
-    if protocol == "A":
+    if protocol == "location":
+        folds = build_leave_location_out_folds(pairs, heldout_ids)
+        folds = filter_folds_excluding_train_only_dates(folds, held_cfg.train_only_sessions)
+    elif protocol == "A":
         folds = build_protocol_a_folds(pairs, heldout_ids)
         folds = filter_folds_excluding_train_only_dates(
             folds, held_cfg.train_only_sessions
         )
-    elif protocol == "B":
+    elif protocol == "stimulus":
         folds = build_protocol_b_folds(pairs, heldout_ids)
         folds = strip_train_only_from_protocol_b_test(
             folds, held_cfg.train_only_sessions
         )
+        folds = [(replace(spec, protocol="stimulus", fold_id=f"stimulus__{spec.heldout_stimulus_id}"), df)
+                 for spec, df in folds]
     else:
         folds = build_protocol_c_folds(
             pairs, heldout_ids, all_sessions=bool(args.all_sessions)
@@ -237,11 +243,10 @@ def main() -> None:
 
     summary_rows: list[dict] = []
     for spec, fold_df in folds:
-        fold_dir = out_dir / spec.fold_id
-        metrics_path = fold_dir / "metrics.json"
-        if metrics_path.is_file() and not args.overwrite:
+        fold_file = out_dir / "folds" / f"{spec.fold_id}.joblib"     # model + metrics + fold trials, no images
+        if fold_file.is_file() and not args.overwrite:
             print(f"skip existing {spec.fold_id}")
-            summary_rows.append(json.loads(metrics_path.read_text()))
+            summary_rows.append(joblib.load(fold_file)["metrics"])
             continue
 
         train_df = fold_df[fold_df["loo_split"] == "train"].copy()
@@ -319,75 +324,8 @@ def main() -> None:
                 flush=True,
             )
 
-        x_te, y_te = build_schira_xy(test_df, **xy_kwargs)
-        y_hat_te = predict_global_channel_ridge(x_te, result)
-        mean_o = np.nanmean(y_te, axis=0).astype(np.float32)
-        mean_r = np.nanmean(y_hat_te, axis=0).astype(np.float32)
-        mean_d = (mean_r - mean_o).astype(np.float32)
-        (vmin, vmax), (rvmin, rvmax) = shared_orig_recon_residual_clims(
-            [apply_mask_nan(mean_o, result.valid)],
-            [apply_mask_nan(mean_r, result.valid)],
-        )
-
-        fold_dir.mkdir(parents=True, exist_ok=True)
-        plot_pixel_mean_maps(
-            apply_mask_nan(mean_o, result.valid),
-            apply_mask_nan(mean_r, result.valid),
-            apply_mask_nan(mean_d, result.valid),
-            fold_dir / "sanity_orig_recon_residual.png",
-            title=(
-                f"{spec.fold_id} · held-out {spec.heldout_stimulus_id}\n"
-                f"Schira global_channel_ridge · {slug}/{layer} · test mean"
-            ),
-            vmin=vmin,
-            vmax=vmax,
-            residual_vmin=rvmin,
-            residual_vmax=rvmax,
-        )
-
-        plot_df = (
-            test_df.sort_values(["date", "condition", "trial_global_id"])
-            .drop_duplicates(["date", "condition"], keep="first")
-            .reset_index(drop=True)
-        )
-        if len(plot_df):
-            x_p, y_p = build_schira_xy(plot_df, **xy_kwargs)
-            y_hat_p = predict_global_channel_ridge(x_p, result)
-            samples = []
-            for i, row in enumerate(plot_df.itertuples(index=False)):
-                samples.append(
-                    (
-                        {
-                            "date": str(row.date),
-                            "condition": str(row.condition),
-                            "shape_type": str(getattr(row, "shape_type", "")),
-                            "stimulus_label": stimulus_label(row),
-                            "trial_global_id": int(row.trial_global_id),
-                            "split": "loo_test",
-                            "trial_dataset": str(
-                                getattr(row, "trial_dataset", "")
-                            ),
-                        },
-                        apply_mask_nan(y_p[i], result.valid),
-                        apply_mask_nan(y_hat_p[i], result.valid),
-                    )
-                )
-            plot_reconstruction_grid(
-                samples,
-                fold_dir / "reconstructions_by_condition.png",
-                title=(
-                    f"{spec.fold_id} · held-out {spec.heldout_stimulus_id}\n"
-                    f"Schira global_channel_ridge LOO protocol {protocol}"
-                ),
-            )
-
-        np.save(fold_dir / "fold_mean_orig.npy", mean_o)
-        np.save(fold_dir / "fold_mean_recon.npy", mean_r)
-        np.save(fold_dir / "valid.npy", result.valid)
-        np.save(fold_dir / "weights.npy", result.weights)
-        joblib.dump(result, fold_dir / "global_channel_ridge.joblib")
-        (fold_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-        fold_df.to_parquet(fold_dir / "fold_pairs.parquet", index=False)
+        fold_file.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump({"model": result, "metrics": metrics, "pairs": fold_df}, fold_file, compress=3)
         summary_rows.append(metrics)
 
     summary_csv = out_dir / "loo_summary.csv"
@@ -453,6 +391,7 @@ def main() -> None:
     )
     print(f"Wrote {out_dir / 'params.yaml'}")
     print(f"Wrote {out_dir / 'folds_index.yaml'}")
+    make_run_report(out_dir, args.config if args.config.is_absolute() else repo / args.config, repo)
 
 
 if __name__ == "__main__":

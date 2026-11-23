@@ -16,7 +16,7 @@ stimuli_config: configs/stimuli/default.yaml
 max_ecc_deg: null
 
 paths:
-  schira_encoding_root: experiments/schira_encoding
+  schira_encoding_root: experiments/schira_and_reg_revised
   dl_features_stimuli_root: Data/VSD_Encoder_01/DL_features_stimuli
   encoding_pairs_root: Data/VSD_Encoder_01/encoding_pairs
   session_register_root: Data/VSD_Encoder_01/session_register/AS_201118d

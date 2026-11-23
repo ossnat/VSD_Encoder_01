@@ -73,11 +73,19 @@ class RevisedGeometry:
 
 
 def load_revised_geometry(path: Path | str, set_name: str) -> RevisedGeometry:
+    """Geometry of encoding set ``set_name``: its day's anchors and its Schira values (``model``, else default)."""
     cfg = yaml.safe_load(Path(path).read_text())
     if set_name not in cfg.get("sets", {}):
         raise KeyError(f"set {set_name!r} not in {path} (have {sorted(cfg.get('sets', {}))})")
-    day = str(cfg["sets"][set_name]["day"])
-    m = cfg["model"]
+    entry = cfg["sets"][set_name]
+    day = str(entry["day"])
+    model_name = str(entry.get("model", cfg["default_model"]))
+    if model_name not in cfg["models"]:
+        raise KeyError(f"set {set_name!r}: model {model_name!r} not in {path} (have {sorted(cfg['models'])})")
+    if model_name != cfg["default_model"] and not set_name.endswith(f"__{model_name}"):
+        raise ValueError(f"set {set_name!r} uses model {model_name!r}: name it '<base>__{model_name}' so its outputs "
+                         "do not overwrite the default model's")
+    m = cfg["models"][model_name]
     an = cfg["days"][day]["anchors"]
     if len(an) != 2:
         raise ValueError(f"day {day}: need exactly 2 anchors, got {len(an)}")

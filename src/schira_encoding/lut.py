@@ -82,11 +82,13 @@ class SchiraLUT:
         ``input_size``, then the CNN downsamples to ``feature_hw``.
         """
         hf, wf = int(feature_hw[0]), int(feature_hw[1])
-        scale_to_input = float(self.input_size) / float(self.canvas_size)
-        row_in = self.stim_row * scale_to_input
-        col_in = self.stim_col * scale_to_input
-        feat_row = row_in * (hf / float(self.input_size))
-        feat_col = col_in * (wf / float(self.input_size))
+        # Pixel centres, not corners: canvas pixel i spans [i, i+1) and its centre is i + 0.5, and a feature cell of
+        # a map downsampled by s covers s input pixels with its centre at s*k + (s-1)/2 (VGG convs keep alignment,
+        # each 2x2 pooling halves it). The same holds for the bilinear canvas->input resize (align_corners=False).
+        # So position p on the canvas sits at (p + 0.5) * n / canvas - 0.5 on any n-wide grid. (Scaling corners
+        # instead read block2/block3 half a cell down-right, 2 and 4 input px.)
+        feat_row = (self.stim_row + 0.5) * (hf / float(self.canvas_size)) - 0.5
+        feat_col = (self.stim_col + 0.5) * (wf / float(self.canvas_size)) - 0.5
         return feat_row, feat_col
 
     def to_npz(self) -> dict[str, Any]:

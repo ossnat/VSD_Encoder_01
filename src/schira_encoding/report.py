@@ -11,7 +11,9 @@ All held-out test trials are predicted with their own fold's model and pooled, t
 * noise ceiling        per pixel, r across stimuli between odd-trial and even-trial means of the measured data
 
 All r's use the fit mask (Schira LUT area within the noise-ceiling hull). Files written into the run folder:
-``orig_vs_pred.png``, ``metrics.png``, ``summary.json``, ``per_stimulus.csv``, ``maps.npz``.
+``orig_vs_pred.png``, ``metrics.png``, ``summary.json``, ``per_stimulus.csv``, ``maps.npz``,
+``channel_weights.csv`` (every channel's weight; mean/min/max over folds) and ``top_channels.png`` (the channels
+with the largest |weight| and what each one adds to the prediction of each stimulus: weight x standardized channel).
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ from matplotlib.colors import Normalize
 from PIL import Image
 from scipy.ndimage import binary_dilation, distance_transform_edt, gaussian_filter, map_coordinates
 
+from src.DL_features.schema import stimulus_map_path
 from src.encoding.schema import encoding_pairs_manifest_path
 from src.evaluation.loss_roi import resolve_loss_roi
 from src.evaluation.mask import masked_map_summary, masked_pearson_r
@@ -112,7 +115,12 @@ def _load_run(run: Path, cfg: dict, repo: Path, window_id: str):
         return [(sid, model, g, "") for sid, g in pairs.groupby("stimulus_id")], "letters", prm
     protocol = {"B": "stimulus"}.get(str(prm.get("protocol")), str(prm.get("protocol")))
     items = []
-    for f in sorted((run / "folds").glob("*.joblib")):
+    files = sorted((run / "folds").glob("*.joblib"))
+    index = run / "folds_index.yaml"
+    if index.exists():                       # only this run's folds; a stale file from an earlier run is skipped
+        keep = {str(e["fold_id"]) for e in (yaml.safe_load(index.read_text()) or {}).get("folds", [])}
+        files = [f for f in files if f.stem in keep]
+    for f in files:
         d = joblib.load(f)
         te = d["pairs"][d["pairs"].loo_split == "test"]
         where = f"({te.pos_x_deg.iloc[0]:g}°, {te.pos_y_deg.iloc[0]:g}°)" if protocol == "location" else ""
@@ -124,7 +132,8 @@ def _load_run(run: Path, cfg: dict, repo: Path, window_id: str):
 
 # ---------------------------------------------------------------- report
 
-def make_run_report(run: Path, config: Path, repo: Path, spread_px: int = 6) -> dict:
+def make_run_report(run: Path, config: Path, repo: Path, spread_px: int = 6, n_top: int = 10,
+                    n_channel_stimuli: int = 5) -> dict:
     run = Path(run)
     cfg = _yaml(config)
     win = _yaml(repo / cfg.get("window_config", "configs/windows/evoked_35_46.yaml"))
@@ -144,8 +153,13 @@ def make_run_report(run: Path, config: Path, repo: Path, spread_px: int = 6) -> 
                  schira_set=schira_set, anchor_session=anchor, spatial_size=spatial,
                  register_root=resolve_output_root(cfg["paths"]["session_register_root"], repo))
     fit = items[0][1].valid                                                  # LUT area within the hull
+    weights = np.stack([np.asarray(m.weights, np.float64) for _, m, _, _ in items])    # (models, C); 1 row per fold
+    top = np.argsort(-np.abs(weights.mean(0)))[:n_top]
+    show_k = set(np.linspace(0, len(items) - 1, min(n_channel_stimuli, len(items))).round().astype(int).tolist())
+    features_root = resolve_data_path(cfg["paths"]["dl_features_stimuli_root"], repo)
+    in_image = {}                                     # stimulus index -> (grey image 224x224, raw top-channel maps)
 
-    rows, names, obs_m, pred_m, odd_m, even_m, feet, ys, yhs = [], [], [], [], [], [], [], [], []
+    rows, names, obs_m, pred_m, odd_m, even_m, feet, ys, yhs, contrib = [], [], [], [], [], [], [], [], [], []
     warnings.filterwarnings("ignore", "Mean of empty slice", RuntimeWarning)   # pixels outside the chamber are NaN
     for sid, model, te, where in items:
         x, y = build_schira_xy(te, **xy_kw)
@@ -157,6 +171,13 @@ def make_run_report(run: Path, config: Path, repo: Path, spread_px: int = 6) -> 
         odd_m.append(np.nanmean(y[1::2], 0)); even_m.append(np.nanmean(y[0::2], 0))
         feet.append(stimulus_footprint(te.image_path, lut, repo, spread_px))
         ys.append(y[:, fit]); yhs.append(yh[:, fit])
+        contrib.append(channel_contributions(x[:, top], model, top))
+        if len(contrib) - 1 in show_k:
+            r0 = te.iloc[0]
+            raw = np.load(stimulus_map_path(features_root, monkey, slug, layer, str(r0.date), str(r0.condition)),
+                          mmap_mode="r")
+            img = Image.open(resolve_data_path(str(r0.image_path), repo)).convert("L").resize((224, 224))
+            in_image[len(contrib) - 1] = (np.asarray(img, np.float32), np.asarray(raw[top], np.float32))
         rows.append(dict(stimulus=names[-1], n_trials=len(te), n_sessions=int(te.date.nunique()),
                          trial_r=float(np.nanmean(tr)), mean_map_r=masked_pearson_r(om, pm, fit)))
     obs_m, pred_m, feet = np.stack(obs_m), np.stack(pred_m), np.stack(feet)
@@ -191,8 +212,25 @@ def make_run_report(run: Path, config: Path, repo: Path, spread_px: int = 6) -> 
             f"\n{slug}/{layer} · Schira {schira_set} · anchor {anchor} · {window_id}")
     plot_orig_vs_pred(names, obs_m, pred_m, feet, lut.valid, vessel, run / "orig_vs_pred.png", head)
     plot_metrics(per, summary, maps, fit, vessel, run / "metrics.png", head)
+    pd.DataFrame(dict(channel=np.arange(weights.shape[1]), weight_mean=weights.mean(0), weight_min=weights.min(0),
+                      weight_max=weights.max(0), abs_rank=np.argsort(np.argsort(-np.abs(weights.mean(0)))) + 1)
+                 ).sort_values("abs_rank").to_csv(run / "channel_weights.csv", index=False)
+    plot_top_channels(top, weights, np.stack(contrib), names, feet & lut.valid, vessel, in_image,
+                      run / "top_channels.png", head)
     print(f"Wrote report into {run}")
     return summary
+
+
+def channel_contributions(x_sel: np.ndarray, model, channels: np.ndarray) -> np.ndarray:
+    """What each selected channel adds to the trial-mean prediction: w_c * standardized channel, (len(channels), H, W).
+
+    ``x_sel`` holds only those channels, (trials, len(channels), H, W). The prediction is the sum of these maps over
+    all channels plus the intercept.
+    """
+    z = np.nanmean(np.asarray(x_sel, np.float64), axis=0)
+    if model.standardize_features:
+        z = (z - model.feature_mean[channels, None, None]) / model.feature_scale[channels, None, None]
+    return (np.asarray(model.weights, np.float64)[channels, None, None] * z).astype(np.float32)
 
 
 # ---------------------------------------------------------------- figures
@@ -271,3 +309,80 @@ def plot_metrics(per, summary, maps, fit, vessel, out, head):
 def _bbox(mask, pad=3):
     r, c = np.nonzero(mask)
     return (max(r.min() - pad, 0) - 0.5, r.max() + pad + 0.5), (max(c.min() - pad, 0) - 0.5, c.max() + pad + 0.5)
+
+
+def _ink_box(grey: np.ndarray, pad: int = 22):
+    vals, counts = np.unique(grey.round(), return_counts=True)
+    r, c = np.nonzero(np.abs(grey - vals[counts.argmax()]) > 1)
+    if r.size == 0:
+        return (0, 224), (0, 224)
+    side = max(np.ptp(r), np.ptp(c)) + 2 * pad                                  # square crop around the ink
+    side = min(side, 224)
+    rc, cc = (r.min() + r.max()) / 2, (c.min() + c.max()) / 2
+    r0, c0 = np.clip(rc - side / 2, 0, 224 - side), np.clip(cc - side / 2, 0, 224 - side)   # stay inside the image
+    return (r0, r0 + side), (c0, c0 + side)
+
+
+def plot_top_channels(top, weights, contrib, names, show, vessel, in_image, out, head):
+    """What the most influential channels detect, and what they add to the prediction.
+
+    Left: weight of each top channel (bar = mean over folds, line = min..max over folds; red = more channel -> higher
+    predicted VSD, blue = lower). Then, per stimulus, two cells per channel:
+      in the image  - where on the stimulus this channel fires (its activation over the faded stimulus; one scale
+                      per channel), i.e. what kind of feature it is: edges of one orientation, filled areas, corners...
+      on the brain  - what it adds to the prediction there (weight x standardized channel, one scale for the grid).
+    """
+    cols = sorted(in_image)
+    nr, nc = len(top), len(cols)
+    vals = np.concatenate([contrib[k][:, show[k]].ravel() for k in cols])
+    lim = float(np.nanpercentile(np.abs(vals), 99)) if vals.size else 1.0
+    norm = Normalize(-lim, lim)
+    act_max = [max(float(in_image[k][1][i].max()) for k in cols) or 1.0 for i in range(nr)]
+    fig = plt.figure(figsize=(2.3 + 2.9 * nc, 1.45 * nr + 1.7))
+    ratios = [1.7] + [1, 1, 0.18] * nc
+    gs = fig.add_gridspec(nr, len(ratios), width_ratios=ratios, wspace=0.04, hspace=0.1,
+                          left=0.03, right=0.93, top=1 - 1.15 / fig.get_figheight(), bottom=0.6 / fig.get_figheight())
+    scale = 10.0 ** np.floor(np.log10(np.abs(weights).max() or 1.0))
+    w = weights[:, top] / scale
+    axw = fig.add_subplot(gs[:, 0])
+    yy = np.arange(nr)
+    axw.barh(yy, w.mean(0), color=np.where(w.mean(0) > 0, "#c44e52", "#4c72b0"), height=0.6)
+    if len(weights) > 1:
+        axw.hlines(yy, w.min(0), w.max(0), color="k", lw=0.8)
+    axw.axvline(0, color="k", lw=0.6)
+    axw.set_yticks(yy, [f"ch {c}" for c in top], fontsize=8)
+    axw.set_ylim(nr - 0.5, -0.5)
+    axw.set_xlabel(f"weight (x {scale:.0e}, per standardized channel)", fontsize=7)
+    axw.tick_params(axis="x", labelsize=7)
+    rb, cb = _bbox(show[cols].any(0), pad=4)
+    for j, k in enumerate(cols):
+        grey, raw = in_image[k]
+        (r0, r1), (c0, c1) = _ink_box(grey)
+        for i in range(nr):
+            ax = fig.add_subplot(gs[i, 1 + 3 * j])
+            ax.imshow(grey, cmap="gray", vmin=-120, vmax=330, extent=(0, 224, 224, 0))       # faded stimulus
+            a = raw[i] / act_max[i]
+            ax.imshow(np.ma.masked_less(a, 0.05), cmap="magma", vmin=0, vmax=1, alpha=0.85, extent=(0, 224, 224, 0),
+                      interpolation="nearest")
+            ax.set_xlim(c0, c1); ax.set_ylim(r1, r0); ax.set_xticks([]); ax.set_yticks([])
+            if i == 0:
+                ax.set_title("in the image", fontsize=6.5)
+            ax = fig.add_subplot(gs[i, 2 + 3 * j])
+            _on_brain(ax, vessel, contrib[k, i], show[k] & np.isfinite(contrib[k, i]), "RdBu_r", norm)
+            ax.set_xlim(*cb); ax.set_ylim(*rb[::-1])
+            if i == 0:
+                ax.set_title("on the brain", fontsize=6.5)
+        a, b = fig.axes[-2 * nr].get_position(), fig.axes[-2 * nr + 1].get_position()
+        fig.text((a.x0 + b.x1) / 2, a.y1 + 0.3 / fig.get_figheight(), names[k], ha="center", va="bottom", fontsize=7.5)
+    cax = fig.add_axes([0.945, 0.55, 0.01, 0.3])
+    fig.colorbar(ScalarMappable(Normalize(0, 1), "magma"), cax=cax, ticks=[0, 1]).ax.set_yticklabels(
+        ["0", "max"], fontsize=6.5)
+    cax.set_title("channel\nactivation", fontsize=6.5)
+    cax = fig.add_axes([0.945, 0.12, 0.01, 0.3])
+    fig.colorbar(ScalarMappable(norm, "RdBu_r"), cax=cax).ax.tick_params(labelsize=6.5)
+    cax.set_title("adds to\nprediction", fontsize=6.5)
+    fig.suptitle(f"{head}\ntop {nr} channels by |weight| · in the image: where the channel fires on the stimulus · "
+                 "on the brain: weight x standardized channel (prediction = sum over all channels + intercept)",
+                 fontsize=8.5, y=1 - 0.08 / fig.get_figheight(), va="top")
+    fig.savefig(out, dpi=130)
+    plt.close(fig)

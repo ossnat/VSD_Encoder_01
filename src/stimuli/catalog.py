@@ -243,6 +243,12 @@ def parse_stimulus_rows(
             size_deg, size_note = size_as_diameter(desc, size_deg)
         elif shape_type in ("bar_vertical", "bar_horizontal"):
             size_note = f"bar length {size_deg:g} deg"
+        # Known catalog error: the black triangle contour (cond3, at (0.6, -0.75)) is one stimulus, 0.4 RADIUS
+        # (diameter 0.8) as labelled on 10/7/2018. 27/6/2018 (same .tim file) and 24/7/2018 label it '0.4 diameter',
+        # which is wrong; draw it with diameter 0.8 everywhere.
+        if shape_type == "triangle_contour" and size_deg is not None and abs(size_deg - 0.4) < 1e-9:
+            size_deg = 0.8
+            size_note = "catalog says '0.4 diameter' (error): same triangle as 10/7/2018 '0.4 radius' -> diameter 0.8"
         # Known catalog typo: 24/7/2018 lists 'Cond 6 Blank' AND 'cond6: black bar horizontal'. The recordings
         # have condAN7 (horizontal bar) and no condAN6 (blank trials are in a separate file), as in every other
         # shapes session, so the horizontal bar is condition 7.

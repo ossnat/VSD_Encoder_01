@@ -56,8 +56,22 @@ def test_feature_coords_scale_with_map_size():
     r56, c56 = lut.feature_sample_coords((56, 56))
     r28, c28 = lut.feature_sample_coords((28, 28))
     m = lut.valid
-    np.testing.assert_allclose(r28[m], r56[m] * 0.5, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(c28[m], c56[m] * 0.5, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(r28[m] + 0.5, (r56[m] + 0.5) * 0.5, rtol=1e-6, atol=1e-6)   # pixel centres
+    np.testing.assert_allclose(c28[m] + 0.5, (c56[m] + 0.5) * 0.5, rtol=1e-6, atol=1e-6)
+
+
+def test_feature_coords_hit_the_cell_whose_receptive_field_holds_the_point():
+    """A canvas point inside block3 cell k (input px 8k..8k+7) must sample cell k, not k + 0.5."""
+    cfg = RenderConfig(canvas_size=224, pixels_per_deg=35.0)          # canvas = input: no resize in between
+    lut = build_schira_lut(geometry=_geometry(), anchor_session="100718a", spatial_size=(16, 16),
+                           render_cfg=cfg, input_size=224)
+    lut.stim_row[:] = 8 * 3 + 3.5                                      # centre of cell 3
+    lut.stim_col[:] = 8 * 5 + 3.5
+    r, c = lut.feature_sample_coords((28, 28))
+    np.testing.assert_allclose(r[lut.valid], 3.0)
+    np.testing.assert_allclose(c[lut.valid], 5.0)
+    r, c = lut.feature_sample_coords((224, 224))
+    np.testing.assert_allclose(r[lut.valid], 27.5)                     # full resolution: unchanged
 
 
 def test_warp_feature_map_constant_channels():
@@ -196,13 +210,13 @@ def test_non_default_schira_values_get_their_own_folders(tmp_path):
     kw = dict(model_slug="vgg16_imagenet", feature_layer="block2", anchor_session="100718a")
     assert warped_feature_dir(tmp_path, "gandalf", schira_set="revised_100718", **kw).name == \
         "vgg16_imagenet_block2__anchor-100718a"
-    assert warped_feature_dir(tmp_path, "gandalf", schira_set="revised_100718__fit_201118", **kw).name == \
-        "vgg16_imagenet_block2__anchor-100718a__schira-fit_201118"
+    assert warped_feature_dir(tmp_path, "gandalf", schira_set="revised_100718__joint_100718_201118", **kw).name == \
+        "vgg16_imagenet_block2__anchor-100718a__schira-joint_100718_201118"
     loo = global_channel_ridge_loo_dir(tmp_path, "gandalf", "win_0035_0046", "vgg16_imagenet", "block2",
-                                       schira_set="revised_100718__fit_201118", anchor_session="100718a",
+                                       schira_set="revised_100718__joint_100718_201118", anchor_session="100718a",
                                        protocol="stimulus", loss_roi="noise_ceiling_hull")
     assert loo.relative_to(tmp_path).as_posix() == \
-        "vgg16_imagenet_block2__anchor-100718a__schira-fit_201118/leave_stimulus_out"
+        "vgg16_imagenet_block2__anchor-100718a__schira-joint_100718_201118/leave_stimulus_out"
     let = global_channel_letters_dir(tmp_path, "gandalf", "win_0035_0046", "vgg16_imagenet", "block2",
                                      anchor_session="100718a", test_session="201118d", schira_set="revised_100718")
     assert let.relative_to(tmp_path).as_posix() == "vgg16_imagenet_block2__anchor-100718a/leave_all_letters_out_201118d"
@@ -223,3 +237,26 @@ def test_stimulus_footprint_finds_a_small_point_on_any_background(tmp_path):
     core = stimulus_footprint([str(p)], lut, tmp_path, spread_px=0)
     assert 1 <= core.sum() <= 12
     assert core.sum() < stimulus_footprint([str(p)], lut, tmp_path, spread_px=3).sum()
+
+
+def test_alpha_is_chosen_on_held_out_stimuli():
+    from src.schira_encoding.global_channel_model import fit_with_alpha_selection, stimulus_val_rows
+
+    rng = np.random.default_rng(2)
+    n_stim, reps, c, h, w = 10, 4, 6, 10, 10
+    stim_x = rng.normal(size=(n_stim, c, h, w))
+    true_w = rng.normal(size=(c,))
+    x = np.repeat(stim_x, reps, axis=0)
+    y = np.einsum("nchw,c->nhw", x, true_w) + rng.normal(scale=0.05, size=(n_stim * reps, h, w))
+    ids = np.repeat([f"s{i}" for i in range(n_stim)], reps)
+
+    is_val = stimulus_val_rows(ids, val_fraction=0.2, seed=0)
+    assert set(ids[is_val]).isdisjoint(ids[~is_val])                 # whole stimuli go to val
+    assert len(set(ids[is_val])) == 2
+
+    res, info = fit_with_alpha_selection(x, y, ids, valid=np.ones((h, w), bool),
+                                         alphas=[1e-3, 1e5, 1e9], seed=0, standardize_features=False)
+    assert info["alpha_selection"] == "val_stimuli"
+    assert res.alpha == 1e-3                                         # clean signal: least shrinkage wins on val
+    assert res.n_samples == n_stim * reps * h * w                    # refit on all trials
+    np.testing.assert_allclose(res.weights, true_w, atol=0.05)

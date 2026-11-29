@@ -55,7 +55,7 @@ def lut_path(
 def _run_name(model_slug: str, feature_layer: str, anchor_session: str, window_id: str | None = None,
               schira_set: str | None = None) -> str:
     name = f"{model_slug}_{feature_layer}__anchor-{anchor_session}"
-    if schira_set and "__" in schira_set:                  # non-default Schira values: revised_100718__fit_201118
+    if schira_set and "__" in schira_set:                  # non-default Schira values: revised_100718__joint_100718_201118
         name = f"{name}__schira-{schira_set.split('__', 1)[1]}"
     if window_id and window_id != DEFAULT_WINDOW:
         name = f"{name}__{window_id}"

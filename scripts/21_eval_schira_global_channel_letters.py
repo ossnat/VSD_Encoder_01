@@ -34,7 +34,7 @@ from src.evaluation.pixel_correlation import (
 from src.paths import project_root, resolve_data_path
 from src.plotting_colormaps import register_mapgeog
 from src.schira_encoding.global_channel_model import (
-    fit_global_channel_ridge,
+    fit_with_alpha_selection,
     predict_global_channel_ridge,
 )
 from src.schira_encoding.io import build_schira_xy, resolve_output_root
@@ -201,6 +201,12 @@ def main() -> None:
         )
     )
 
+    alpha_sel = dict(
+        mode=str(gcr_cfg.get("alpha_selection", "val_stimuli")),
+        val_fraction=float(gcr_cfg.get("alpha_val_fraction", 0.2)),
+        seed=int(gcr_cfg.get("alpha_val_seed", 17)),
+    )
+
     xy_kwargs = dict(
         repo=repo,
         out_root=out_root,
@@ -222,13 +228,11 @@ def main() -> None:
     print(f"Fit pixels: {int(fit_mask.sum())}  out={out_dir}", flush=True)
 
     x_train, y_train = build_schira_xy(train_df, **xy_kwargs)
-    result = fit_global_channel_ridge(
-        x_train,
-        y_train,
-        valid=fit_mask,
-        alphas=alphas,
-        standardize_features=standardize,
+    result, alpha_info = fit_with_alpha_selection(          # alpha chosen on held-out non-letter stimuli
+        x_train, y_train, train_df["stimulus_id"],
+        valid=fit_mask, alphas=alphas, standardize_features=standardize, **alpha_sel,
     )
+    del x_train, y_train
     print(
         f"Fit done: alpha={result.alpha:.4g} intercept={result.intercept:.6g} "
         f"n_samples={result.n_samples}",
@@ -290,6 +294,7 @@ def main() -> None:
         "pixel_mean_r_masked": enc_mean_r,
         "oe_mean_r_masked": oe_mean_r,
         "alpha": float(result.alpha),
+        **alpha_info,
         "intercept": float(result.intercept),
         "n_fit_pixels": int(result.valid.sum()),
         "n_samples": int(result.n_samples),

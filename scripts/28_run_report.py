@@ -3,7 +3,8 @@
 
 Writes into the run folder ``orig_vs_pred.png`` (stimulus pixels of the measured and predicted mean on the brain
 image), ``metrics.png`` (pixel-r maps, per-stimulus spatial r, summary numbers), ``summary.json``,
-``per_stimulus.csv`` and ``maps.npz``. Scripts 20 and 21 call it at the end; run it by hand to redo a report.
+``per_stimulus.csv``, ``maps.npz``, ``channel_weights.csv`` and ``top_channels.png`` (the most influential channels:
+what they detect in the image and what they add on the brain). Scripts 20 and 21 call it at the end; run it by hand to redo a report.
 
 Example::
 

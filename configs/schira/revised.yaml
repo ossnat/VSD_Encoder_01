@@ -7,14 +7,15 @@
 #                               w = k log(E exp(i P f_a) + a)
 #   5. camera                   exact similarity through the day's two anchors (Joanna's winner pairs)
 #
-# Values: see ``models`` (default: the joint fit over 10/07/18 + 20/11/18, registration_revised/fit_stretch.py).
+# Values: see ``models`` (default since 2026-11-29: the fit on 20/11/18 alone; the joint fit over 10/07/18 + 20/11/18 is
+# kept as ``joint_100718_201118``, registration_revised/fit_stretch.py).
 # Anchors: (stimulus px, camera px), 1-based (row, col) as in Joanna's tables; the camera is day-level (Joanna's
 # assumption: the camera did not move within a day). Sessions of a day are aligned to the anchor session by
 # src/session_register (vessels).
 
 # Schira value sets. Pick one per encoding set (``sets.<name>.model``); without it, ``default_model`` is used.
 # Add a set here to try other values; the encoding outputs of a non-default set go to their own folders.
-default_model: joint_100718_201118
+default_model: fit_201118
 
 models:
   joint_100718_201118:        # joint fit, thesis set 10/07/18 + 20/11/18, 2.27 px (registration_revised/README.md)
@@ -44,9 +45,9 @@ days:
 
 # Encoding sets: name -> day (+ optional model). Select one with ``schira_set`` in configs/schira_encoding/*.yaml.
 # A set with a non-default model must be named ``<base>__<model>``; that suffix keeps its LUT, warped features and
-# results apart (e.g. .../vgg16_imagenet_block2__anchor-100718a__schira-fit_201118/).
+# results apart (e.g. .../vgg16_imagenet_block2__anchor-100718a__schira-joint_100718_201118/).
 sets:
   revised_100718: {day: "100718"}
   revised_201118: {day: "201118"}
-  revised_100718__fit_201118: {day: "100718", model: fit_201118}
-  revised_201118__fit_201118: {day: "201118", model: fit_201118}
+  revised_100718__joint_100718_201118: {day: "100718", model: joint_100718_201118}
+  revised_201118__joint_100718_201118: {day: "201118", model: joint_100718_201118}

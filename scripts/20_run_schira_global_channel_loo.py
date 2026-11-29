@@ -45,7 +45,7 @@ from src.loo.folds import (
 from src.paths import project_root, resolve_data_path
 from src.plotting_colormaps import register_mapgeog
 from src.schira_encoding.global_channel_model import (
-    fit_global_channel_ridge,
+    fit_with_alpha_selection,
     predict_global_channel_ridge,
 )
 from src.schira_encoding.io import (
@@ -241,6 +241,12 @@ def main() -> None:
         )
     )
 
+    alpha_sel = dict(
+        mode=str(gcr_cfg.get("alpha_selection", "val_stimuli")),
+        val_fraction=float(gcr_cfg.get("alpha_val_fraction", 0.2)),
+        seed=int(gcr_cfg.get("alpha_val_seed", 17)),
+    )
+
     summary_rows: list[dict] = []
     for spec, fold_df in folds:
         fold_file = out_dir / "folds" / f"{spec.fold_id}.joblib"     # model + metrics + fold trials, no images
@@ -269,14 +275,16 @@ def main() -> None:
             spatial_size=spatial,
             register_root=register_root,
         )
-        x_train, y_train = build_schira_xy(train_df, **xy_kwargs)
-        result = fit_global_channel_ridge(
-            x_train,
-            y_train,
-            valid=fit_mask,
-            alphas=alphas,
-            standardize_features=standardize,
+        # Alpha is chosen on held-out training stimuli (not on the test stimulus), then the model is refit on all
+        # train + val trials of the fold.
+        fit_df = pd.concat([train_df, val_df], ignore_index=True)
+        x_train, y_train = build_schira_xy(fit_df, **xy_kwargs)
+        result, alpha_info = fit_with_alpha_selection(
+            x_train, y_train, fit_df["stimulus_id"],
+            valid=fit_mask, alphas=alphas, standardize_features=standardize, **alpha_sel,
         )
+        del x_train, y_train
+        print(f"  alpha={result.alpha:g} ({alpha_info['alpha_selection']})", flush=True)
 
         metrics: dict = {
             "fold_id": spec.fold_id,
@@ -291,6 +299,7 @@ def main() -> None:
             "n_fit_pixels": int(result.valid.sum()),
             "n_samples": int(result.n_samples),
             "alpha": float(result.alpha),
+            **alpha_info,
             "intercept": float(result.intercept),
             "leakage_ok": bool(spec.leakage_ok),
             "notes": spec.notes,
@@ -304,8 +313,7 @@ def main() -> None:
         }
 
         for split_name, split_df in (
-            ("train", train_df),
-            ("val", val_df),
+            ("train", fit_df),
             ("test", test_df),
         ):
             if split_df.empty:

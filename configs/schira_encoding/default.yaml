@@ -40,6 +40,11 @@ ridge:
 global_channel_ridge:
   alphas: [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0]
   standardize_features: true
+  # val_stimuli: hold out alpha_val_fraction of the training stimuli (all their trials), pick the alpha with the best
+  #              mean trial spatial r on them, refit on all training trials. gcv: old leave-one-(trial,pixel)-out.
+  alpha_selection: val_stimuli
+  alpha_val_fraction: 0.2
+  alpha_val_seed: 17
 
 # Fit + masked metrics: same named ROI as flatten LOO (not the old circle r=50).
 # Intersected with LUT.valid at train time.

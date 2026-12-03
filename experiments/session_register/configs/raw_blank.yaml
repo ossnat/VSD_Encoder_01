@@ -1,0 +1,35 @@
+# Session registration on raw blank trials (un-normalized vessel images).
+#
+#   scripts/py scripts/14b_register_raw_blanks.py --config experiments/session_register/configs/raw_blank.yaml
+#
+# Every session that has a raw blank file is registered onto ``target_session``. Set it to 201118a once that
+# session's blank file is in ``raw_dir``; nothing else needs to change.
+
+monkey: gandalf
+target_session: 100718a           # registration target (reference camera); planned: 201118a
+raw_dir: Data/VSD_Encoder_01/MP_based_blank_per_session
+year: "18"                         # struct ``date`` is DDMM; the year is added to form the session name
+
+# Image: mean raw counts over these frames (half-open). Frame 0 is empty; a blank trial has no stimulus,
+# so all other frames show the same static vessels.
+frames: [1, 256]
+
+# Vessel image: ratio high-pass against the illumination fall-off, then a light blur.
+flat_sigma_px: 8.0
+smooth_sigma_px: 0.7
+
+# Pixels that drive the fit: a disk inside the chamber (the chamber ring is left out).
+mask_radius_px: 35.0
+mask_center_rc: null               # null = image centre
+
+# Transform types fitted (each refines the one before it), and the one written as transform.yaml.
+transform_types: [translation, rigid, similarity, affine, projective]
+selected_type: similarity
+max_rotation_deg: 30.0             # coarse rotation search range
+rotation_step_deg: 1.0
+
+# Transforms, summary table and QC figures. ``{target}`` is replaced by target_session.
+output_dir: Data/VSD_Encoder_01/session_register/RAW_{target}
+
+# For comparison: the current transforms (vessel landmarks on the processed H5 frames), when they share the target.
+h5_register_root: Data/VSD_Encoder_01/session_register/AS_{target}

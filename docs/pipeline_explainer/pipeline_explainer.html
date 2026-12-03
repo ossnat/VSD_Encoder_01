@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VSD encoding pipeline: current state</title>
+<style>
+  @page { size: A4; margin: 18mm 17mm 18mm 17mm; }
+  :root { --ink:#1d1d1f; --muted:#5a5a60; --rule:#d0d0d6; --accent:#2f5d8a; --soft:#f3f5f8; --warn:#8a5a2f; }
+  body { font-family: "Charter", "Georgia", serif; color: var(--ink); font-size: 10.6pt; line-height: 1.42; background:#fff; }
+  h1 { font-family: "Helvetica Neue", Arial, sans-serif; font-size: 19pt; margin: 0 0 2pt; letter-spacing: -0.2px; }
+  .sub { font-family: "Helvetica Neue", Arial, sans-serif; color: var(--muted); font-size: 10pt; margin-bottom: 12pt; }
+  h2 { font-family: "Helvetica Neue", Arial, sans-serif; font-size: 13pt; color: var(--accent); margin: 16pt 0 4pt; border-bottom: 1px solid var(--rule); padding-bottom: 2pt; break-after: avoid; }
+  h3 { font-family: "Helvetica Neue", Arial, sans-serif; font-size: 10.8pt; margin: 10pt 0 2pt; break-after: avoid; }
+  p { margin: 3pt 0 6pt; }
+  ul, ol { margin: 2pt 0 6pt; padding-left: 17pt; }
+  li { margin: 1.5pt 0; }
+  table { border-collapse: collapse; width: 100%; margin: 4pt 0 8pt; font-size: 9.4pt; break-inside: avoid; }
+  th, td { border-bottom: 1px solid var(--rule); padding: 3pt 5pt; text-align: left; vertical-align: top; }
+  th { font-family: "Helvetica Neue", Arial, sans-serif; font-weight: 600; background: var(--soft); }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .box { background: var(--soft); border-left: 3px solid var(--accent); padding: 5pt 8pt; margin: 6pt 0 8pt; break-inside: avoid; }
+  .box.warn { border-left-color: var(--warn); background: #faf5ef; }
+  .tag { font-family: "Helvetica Neue", Arial, sans-serif; font-size: 8.5pt; font-weight: 600; color: var(--accent); text-transform: uppercase; letter-spacing: .4px; }
+  .muted { color: var(--muted); }
+  code { font-family: "Menlo", monospace; font-size: 8.8pt; }
+  figure { margin: 6pt 0 4pt; break-inside: avoid; }
+  figcaption { font-size: 9pt; color: var(--muted); margin-top: 2pt; }
+  .eq { font-family: "Menlo", monospace; font-size: 9.6pt; background: var(--soft); padding: 4pt 8pt; margin: 4pt 0 6pt; display: block; }
+  .pb { break-before: page; }
+</style>
+</head>
+<body>
+
+<h1>VSD encoding pipeline: what is done today</h1>
+<div class="sub">Gandalf, 13 sessions (May–November 2018) · state of the code on 1 December 2026 · branch <code>schira_and_registration_after_revision</code></div>
+
+<p><b>Aim.</b> For every trial, predict the VSD map (the mean of frames 35–45 on the 100×100 camera grid) from the image of the stimulus shown. The prediction combines two ingredients. The first is a fixed bank of image filters taken from an image-recognition network (VGG-16); nothing in this network is trained on our data. The second is the Schira retinotopic map, which places each visual-field location on the cortex and then on the camera. Only a handful of numbers are fitted to the VSD data: one weight per filter type. The model is always scored on stimuli it never saw during fitting.</p>
+
+<p>The numbers in the diagram are the script names in <code>scripts/</code> (for example, 14 is <code>14_register_all_to_anchor.py</code>).</p>
+
+<figure>
+<svg viewBox="0 0 760 735" width="100%" xmlns="http://www.w3.org/2000/svg" font-family="Helvetica Neue, Arial, sans-serif">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#555"/>
+    </marker>
+    <style>
+      .b { fill:#fff; stroke:#7a8796; stroke-width:1.2; rx:6; }
+      .bs { fill:#eef3f9; stroke:#2f5d8a; stroke-width:1.4; rx:6; }
+      .bm { fill:#f6f1fa; stroke:#6b4f8a; stroke-width:1.4; rx:6; }
+      .bo { fill:#f4f4f4; stroke:#999; stroke-width:1; rx:6; }
+      .t { font-size:13px; font-weight:600; fill:#1d1d1f; }
+      .s { font-size:11px; fill:#4a4a50; }
+      .hd { font-size:12px; font-weight:700; fill:#2f5d8a; letter-spacing:.6px; }
+      .a { stroke:#555; stroke-width:1.4; fill:none; marker-end:url(#ah); }
+    </style>
+  </defs>
+
+  <text x="135" y="18" text-anchor="middle" class="hd">STIMULUS SIDE</text>
+  <text x="380" y="18" text-anchor="middle" class="hd" fill="#6b4f8a">RETINOTOPY (SCHIRA)</text>
+  <text x="625" y="18" text-anchor="middle" class="hd">VSD SIDE</text>
+
+  <!-- left column -->
+  <rect x="20" y="34" width="230" height="58" class="b"/>
+  <text x="135" y="57" text-anchor="middle" class="t">01b  Stimulus images</text>
+  <text x="135" y="75" text-anchor="middle" class="s">one 210×210 canvas per stimulus</text>
+
+  <rect x="20" y="140" width="230" height="70" class="bs"/>
+  <text x="135" y="163" text-anchor="middle" class="t">02b  CNN features</text>
+  <text x="135" y="181" text-anchor="middle" class="s">frozen VGG-16 filter responses</text>
+  <text x="135" y="196" text-anchor="middle" class="s">(in stimulus coordinates)</text>
+
+  <!-- right column -->
+  <rect x="510" y="34" width="230" height="58" class="b"/>
+  <text x="625" y="57" text-anchor="middle" class="t">01  Trial maps</text>
+  <text x="625" y="75" text-anchor="middle" class="s">mean of frames 35–45, per trial</text>
+
+  <rect x="510" y="140" width="230" height="58" class="b"/>
+  <text x="625" y="163" text-anchor="middle" class="t">01c  Trial pairs</text>
+  <text x="625" y="181" text-anchor="middle" class="s">trial map ↔ stimulus image (1581)</text>
+
+  <rect x="510" y="246" width="230" height="70" class="bs"/>
+  <text x="625" y="269" text-anchor="middle" class="t">14  Vessel registration</text>
+  <text x="625" y="287" text-anchor="middle" class="s">every session moved onto</text>
+  <text x="625" y="302" text-anchor="middle" class="s">the 10/07a camera grid</text>
+
+  <!-- middle column -->
+  <rect x="265" y="246" width="230" height="70" class="bm"/>
+  <text x="380" y="269" text-anchor="middle" class="t">Schira mapping (config)</text>
+  <text x="380" y="287" text-anchor="middle" class="s">a, α, stretch r (20/11 fit)</text>
+  <text x="380" y="302" text-anchor="middle" class="s">+ 2 anchor points per day</text>
+
+  <rect x="265" y="360" width="230" height="70" class="bm"/>
+  <text x="380" y="383" text-anchor="middle" class="t">10  Lookup table</text>
+  <text x="380" y="401" text-anchor="middle" class="s">each camera pixel → the stimulus</text>
+  <text x="380" y="416" text-anchor="middle" class="s">pixel it sees</text>
+
+  <rect x="265" y="474" width="230" height="70" class="bs"/>
+  <text x="380" y="497" text-anchor="middle" class="t">11  Features onto the camera</text>
+  <text x="380" y="515" text-anchor="middle" class="s">each camera pixel reads the filter</text>
+  <text x="380" y="530" text-anchor="middle" class="s">responses at its stimulus location</text>
+
+  <!-- model -->
+  <rect x="150" y="590" width="460" height="62" class="bs"/>
+  <text x="380" y="613" text-anchor="middle" class="t">20  Held-out shapes   ·   21  Held-out letters</text>
+  <text x="380" y="633" text-anchor="middle" class="s">VSD ≈ Σ (weight of filter type × its response) + constant; same weights at every pixel</text>
+
+  <!-- outputs -->
+  <rect x="150" y="684" width="460" height="44" class="bo"/>
+  <text x="380" y="702" text-anchor="middle" class="t" style="font-size:12px">28 report → 29 compare runs</text>
+  <text x="380" y="719" text-anchor="middle" class="s">30 channel pictures · 31 channel stability · 32 measured vs predicted</text>
+
+  <!-- arrows -->
+  <path d="M135,92 L135,138" class="a"/>
+  <path d="M625,92 L625,138" class="a"/>
+  <path d="M250,63 C380,63 420,169 508,169" class="a"/>
+  <path d="M625,198 L625,244" class="a"/>
+  <path d="M380,316 L380,358" class="a"/>
+  <path d="M380,430 L380,472" class="a"/>
+  <path d="M135,210 L135,509 L263,509" class="a"/>
+  <path d="M380,544 L380,588" class="a"/>
+  <path d="M625,316 L625,560 L560,560 L560,588" class="a"/>
+  <path d="M380,652 L380,682" class="a"/>
+</svg>
+<figcaption>Blue: steps explained in detail below. Purple: the retinotopic bridge between stimulus space and camera space. The CNN features never depend on the brain; only the lookup table changes when the Schira values change.</figcaption>
+</figure>
+
+<h2>1. Preparation steps (short)</h2>
+<ul>
+  <li><b>01b Stimulus images.</b> Each condition in Joanna's stimulus sheets is drawn on a 210×210 canvas at 35 px per degree. The canvas covers the lower-right quadrant, 0–6° to the right of and below fixation, with fixation at its top-left corner. Sizes are read as diameters. Contours and bars are 1 px wide, and letters come from the original bitmaps. The background is grey 128 (186 in the contrast sessions). One rule corrects a sheet error: the triangle contour labelled "0.4 diameter" is the same Ø 0.8 triangle as on 10/07.</li>
+  <li><b>01 Trial maps.</b> For each trial in the H5 files, frames 35–45 are averaged pixel by pixel, giving one 100×100 map per trial. No normalization is added to what is already in the H5 files: Joanna's MATLAB processing, i.e. division by the pre-stimulus (DC) level per pixel, heartbeat-triggered acquisition, and subtraction of the blank condition.</li>
+  <li><b>01c Trial pairs.</b> Each trial map is joined to the image of the stimulus shown. This gives 1581 trials from 13 sessions, each with its session, condition, stimulus id, size and position.</li>
+</ul>
+<p class="muted"><b>Choice of frame window.</b> Earlier stages tried frames 32–36, 32–41, 35–41 and 35–42, plus versions with an extra per-trial baseline z-score. The current default is 35–45 without z-score; the older z-score runs are kept separately. The written record does not state why 35–45 was preferred over the shorter windows.</p>
+
+<h2>2. CNN features (02b)</h2>
+<h3>What the network is</h3>
+<p>VGG-16 is an image-recognition network trained in 2014 on ImageNet (about 1.2 million photographs in 1000 object categories). We use it frozen: none of its numbers are changed on our data. We only read out its internal responses to our stimuli.</p>
+<p>The network is a stack of layers. Each layer applies many small filters (3×3 pixels of its input) at every position of the image, and every position uses the same filter. A useful picture is a population of identically tuned units tiled across the visual field, one population per filter. A layer's output is therefore, for each filter (called a <i>channel</i>), a map of how strongly that filter responds at each position. In the first layers the learned filters resemble oriented edge and contrast detectors; deeper filters combine these into corners, curvature and textures. Between blocks of layers a <i>max-pooling</i> step halves the map size (each output keeps the strongest of 4 neighbouring values). This loses some position detail and makes each unit's receptive field larger.</p>
+<h3>What is done</h3>
+<ul>
+  <li>The 210×210 canvas is resized to 224×224, the input size the network expects, and its colours are scaled the standard ImageNet way.</li>
+  <li>The responses of one chosen layer (a "tap") are saved, once per distinct stimulus image.</li>
+  <li>These maps are in stimulus coordinates and know nothing about the brain, so they never need recomputing when the Schira values change.</li>
+</ul>
+<table>
+  <tr><th>Tap</th><th>Position in the network</th><th class="n">Map size</th><th class="n">Channels</th><th class="n">Receptive field</th></tr>
+  <tr><td>block1_prepool</td><td>after the 2 filter layers of block 1, before pooling</td><td class="n">224×224</td><td class="n">64</td><td class="n">5 px ≈ 0.13°</td></tr>
+  <tr><td>block1</td><td>after the first pooling</td><td class="n">112×112</td><td class="n">64</td><td class="n">6 px ≈ 0.16°</td></tr>
+  <tr><td>block2_prepool</td><td>after the 2 filter layers of block 2, before pooling</td><td class="n">112×112</td><td class="n">128</td><td class="n">14 px ≈ 0.37°</td></tr>
+  <tr><td>block2</td><td>after the second pooling</td><td class="n">56×56</td><td class="n">128</td><td class="n">16 px ≈ 0.43°</td></tr>
+</table>
+<p class="muted">1 input pixel = 6°/224 ≈ 0.027°. "Receptive field" here is the largest image region that can affect a unit. Most of a unit's sensitivity lies in a smaller central part.</p>
+<h3>Options and why these</h3>
+<ul>
+  <li><b>Other networks.</b> Before the Schira approach, ResNet-18, CORnet-S (a network built to resemble the ventral stream), a Gabor-wavelet filter bank and all VGG-16 blocks were compared. That comparison used a different model with no retinotopy: every camera pixel had its own weights over all features. There has been no direct ResNet vs VGG comparison inside the current pipeline.</li>
+  <li><b>Why early VGG blocks.</b> The current pipeline needs a feature value at the visual-field position of every camera pixel (section 6), so the feature maps must keep fine spatial detail. Deeper VGG blocks have coarse maps: block 4 is 14×14 (one value per 0.43°) and block 5 is 7×7 (one value per 0.86°). ResNet-18 already reduces its maps to 56×56 in its first stage. VGG's first two blocks keep 224, 112 and 56 px maps.</li>
+  <li><b>Before or after pooling.</b> All four taps in the table are run. Going from block 1 to block 2 improves the scores much more than the choice before/after pooling does (section 8).</li>
+</ul>
+
+<h2>3. Vessel registration (14)</h2>
+<h3>Why it is needed</h3>
+<p>The camera sits slightly differently in each session, so the same pixel (row, column) does not show exactly the same piece of cortex. The model uses one Schira lookup table, built for the camera of session 10/07a (the <i>reference session</i>). Every other session's trial maps are therefore moved onto the 10/07a pixel grid first. Blood vessels serve as the common landmarks.</p>
+<h3>What is done</h3>
+<ol>
+  <li><b>Image.</b> 40 random trials per session (fixed seed). Each trial's frames 5–25 are averaged, which is before the evoked response.</li>
+  <li><b>Two vessels traced.</b> Inside a fixed search region (a disk of radius 40 px, rows 38–82, chamber rim excluded), the two darkest dips are taken in each column of the mean image. A dip counts only if it stands out by at least 12% of that column's brightness range and is darker than the column's median. The dips are joined into two curves, an upper and a lower vessel. The image is not smoothed or filtered for this step.</li>
+  <li><b>Six labelled points.</b> Three points per vessel, at evenly spaced columns where both vessels are detected (18% trimmed at each end; the vessels must be at least 8 px apart). Each point carries a label (vessel, station number), so points are paired by label, never by "nearest point". The reference session's 6 points are frozen in a file (columns 35, 50, 65).</li>
+  <li><b>Transform.</b> A <i>rigid</i> transform (rotation + shift, no change of scale) is fitted by least squares to the matched point pairs (the Kabsch method), rotating about the image centre.</li>
+  <li><b>Use.</b> Every trial map of the session is moved with this transform, using bilinear interpolation. Pixels that come from outside the image are marked missing. The reference session is not moved.</li>
+</ol>
+<h3>Options tried (September 2026) and the choice</h3>
+<table>
+  <tr><th>Method</th><th>Idea</th><th>Status</th></tr>
+  <tr><td>Percentile clipping + top-hat</td><td>saturate everything except the darkest pixels</td><td>dropped: also keeps the noisy chamber corners and texture</td></tr>
+  <tr><td>Black top-hat ± background subtraction (a high-pass filter)</td><td>keep dark structures narrower than ~6 px</td><td>in the code, not used by script 14</td></tr>
+  <tr><td>Vessel filters (Frangi, Sato, Meijering, h-maxima)</td><td>standard detectors of tube-like structures</td><td>dropped: each vessel came out as two parallel lines (its two walls)</td></tr>
+  <tr><td>Inter-trial correlation / stability maps</td><td>pixels that stay constant across trials = vessels</td><td>kept only as a QC display</td></tr>
+  <tr><td>Whole-image matching (phase correlation + rotation search; correlation or mutual-information score)</td><td>align the two vessel images directly, without points</td><td>kept only as a fallback when &lt; 2 points match; never used today</td></tr>
+  <tr><td><b>Labelled points on two traced vessels + rigid fit</b></td><td>match the same vessel and station in both sessions</td><td><b>current</b></td></tr>
+</table>
+<p>What the record shows about the choice: the vessel filters split each vessel into its two walls, clipping keeps rim noise, and pairing by label was chosen on purpose to avoid wrong pairings. The full reasoning from September was not written down.</p>
+<h3>Results today (12 sessions onto 10/07a)</h3>
+<table>
+  <tr><th>Session</th><th class="n">Rotation</th><th class="n">Shift (col, row) px</th><th class="n">Points matched</th><th class="n">Leftover error, px</th></tr>
+  <tr><td>100718b</td><td class="n">4.8°</td><td class="n">0.6, −3.4</td><td class="n">6/6</td><td class="n">4.9</td></tr>
+  <tr><td>130618c</td><td class="n">16.1°</td><td class="n">3.9, −6.4</td><td class="n">6/6</td><td class="n">8.6</td></tr>
+  <tr><td>130618d</td><td class="n">12.6°</td><td class="n">−1.6, −4.4</td><td class="n">6/6</td><td class="n">4.1</td></tr>
+  <tr><td>201118a</td><td class="n">25.5°</td><td class="n">−3.8, −6.7</td><td class="n">6/6</td><td class="n">5.6</td></tr>
+  <tr><td>201118c</td><td class="n">16.4°</td><td class="n">−1.6, 2.7</td><td class="n">6/6</td><td class="n">3.9</td></tr>
+  <tr><td>201118d</td><td class="n">2.7°</td><td class="n">2.0, −3.7</td><td class="n">4/5</td><td class="n">3.2</td></tr>
+  <tr><td>230518b</td><td class="n">7.8°</td><td class="n">−6.2, 0.7</td><td class="n">6/6</td><td class="n">5.8</td></tr>
+  <tr><td>240718a</td><td class="n">4.3°</td><td class="n">1.3, −0.6</td><td class="n">6/6</td><td class="n">1.8</td></tr>
+  <tr><td>240718b</td><td class="n">27.8°</td><td class="n">−4.6, −3.2</td><td class="n">4/5</td><td class="n">5.6</td></tr>
+  <tr><td>240718c</td><td class="n">9.5°</td><td class="n">−3.0, −0.6</td><td class="n">6/6</td><td class="n">3.5</td></tr>
+  <tr><td>270618b</td><td class="n">24.2°</td><td class="n">−0.8, −7.2</td><td class="n">6/6</td><td class="n">7.3</td></tr>
+  <tr><td>290518a</td><td class="n">0.5°</td><td class="n">−0.5, −5.5</td><td class="n">6/6</td><td class="n">4.6</td></tr>
+</table>
+<p class="muted">Leftover error = root-mean-square distance between matched points after the fit.</p>
+<div class="box warn"><span class="tag">Known problems with the current registration</span>
+<ul>
+  <li><b>The images are normalized frames, not vessel pictures.</b> The H5 frames are already divided by each pixel's own pre-stimulus level and blank-subtracted, so static vessel shadows largely cancel. What remains looks like an embossed edge pattern: a dark line with a bright line beside it. A likely cause is small image motion between a trial and its references, but this has not been tested. The darkest dip, which the method takes as the vessel, may therefore sit on one vessel wall rather than the centre, and which wall may differ between sessions.</li>
+  <li><b>Large leftover errors:</b> 1.8–8.6 px (median about 4.7 px) on a 100×100 grid.</li>
+  <li><b>Sessions from the same day get very different transforms</b> (20/11: 25.5°, 16.4°, 2.7°; 24/07: 4.3°, 27.8°, 9.5°). This conflicts with the assumption that the camera does not move within a day.</li>
+  <li><b>No change of scale is allowed</b>, so a zoom difference between days cannot be corrected.</li>
+</ul></div>
+
+<h2>4. The Schira mapping (configuration)</h2>
+<p>This is the retinotopic model that links a point of the stimulus (in degrees) to a point of the camera image. It is the model from Joanna's thesis (Schira et al. 2007, the version with shear), with one change in the first step. Five steps:</p>
+<ol>
+  <li><b>Pixels to degrees.</b> x = column/35, y = −row/35 (the true 35 px/°; fixation at the canvas corner).</li>
+  <li><b>Horizontal stretch.</b> x′ = r·x, with y unchanged.</li>
+  <li><b>Polar coordinates.</b> Eccentricity E and polar angle θ.</li>
+  <li><b>Schira 2007.</b> The visual-field point is mapped to a 2-D cortical position w. Parameter <i>a</i> sets where the logarithmic compression starts (near-foveal magnification). <i>α</i> sets how the polar angle is compressed across the width of V1. Two shear constants are fixed (0.76 and 0.1821) and not fitted. An overall scale <i>k</i> is set to 1; it plays no role because step 5 absorbs any uniform scale.</li>
+  <li><b>Camera.</b> For each recording day, two anchor points chosen by Joanna (a stimulus position and the camera pixel where its response sits) fix an exact <i>similarity</i> transform: shift, rotation and one uniform scale. Two points determine these four numbers exactly, so this step has no free parameters. The mirror orientation is fixed to match Joanna's convention.
+    <ul><li>10/07: upper end of the vertical bar, and bottom of the circle.</li>
+        <li>20/11: two letter corners in session 201118a.</li></ul></li>
+</ol>
+<h3>Difference from Joanna's version</h3>
+<p>Joanna's code converted stimulus pixels to degrees on a grid (<code>retino_mat</code>) that compresses the horizontal axis relative to the vertical. We use the true 35 px/° and make that compression an explicit parameter, the stretch r. Fitted on the registration points, r = 0.536–0.62 in every point set. Her grid corresponds to r ≈ 0.54. Without the stretch (r = 1) the error on 20/11 rises from 1.7 to 18 px.</p>
+<p>As a check, we re-ran her registration score in Python and reproduced her thesis value exactly (2.56 px). Her "RMSD" is in fact the mean distance over the non-anchor points.</p>
+<h3>Which values: options and the choice</h3>
+<table>
+  <tr><th>Value set</th><th class="n">a</th><th class="n">α</th><th class="n">r</th><th class="n">Error on 10/07 points</th><th class="n">Error on 20/11 points</th></tr>
+  <tr><td><b>20/11 points alone (current default, since 29/11)</b></td><td class="n">1.12</td><td class="n">1.54</td><td class="n">0.536</td><td class="n">3.22 px</td><td class="n">1.72 px</td></tr>
+  <tr><td>Joint fit 10/07 + 20/11 (default until 29/11)</td><td class="n">1.43</td><td class="n">1.50</td><td class="n">0.539</td><td class="n">2.95 px</td><td class="n">1.81 px</td></tr>
+  <tr><td>10/07 points alone</td><td class="n">4.91</td><td class="n">1.42</td><td class="n">0.620</td><td class="n">1.93 px</td><td class="n">6.52 px</td></tr>
+</table>
+<p class="muted">Errors are mean distances in camera pixels over the non-anchor registration points.</p>
+<ul>
+  <li>The 10/07-only fit is unreliable: it rests on 4 scored points, all within 1.25° of fixation, and <i>a</i> ends at the edge of its allowed range.</li>
+  <li>The joint fit was replaced by the 20/11 fit at the PI's request. On the 10/07 points it is only 0.27 px worse.</li>
+  <li><b>The same values are used for every session.</b> The reference camera is 10/07a, so the lookup table combines the 20/11 values of a, α and r with the 10/07 anchor points.</li>
+  <li><b>Removed earlier:</b> a fitted affine camera model for 10/07, and an optimization step that adjusted the mapping parameters against the VSD maps during training. Both were removed on 22/11, when the mapping above replaced them.</li>
+</ul>
+
+<h2>5. Lookup table (10)</h2>
+<p>For the centre of every camera pixel of the reference session, the chain of section 4 is run backwards: camera → Schira inverse → degrees → undo the stretch → canvas pixel. The result is a table saying, for each camera pixel, which stimulus position it "sees". A pixel is marked invalid when its position falls outside the canvas or outside the mapped quadrant: 3826 of the 10,000 pixels are valid.</p>
+<p><b>Why backwards.</b> Going from camera to stimulus gives every camera pixel exactly one source position. Pushing stimulus pixels forward onto the camera would leave holes where the cortex magnifies the image, and pile-ups where it compresses it.</p>
+<p>One table serves every CNN layer, because the canvas position is simply rescaled to each layer's map size. The table is rebuilt only when the Schira values or anchors change.</p>
+
+<h2>6. CNN features onto the camera (11)</h2>
+<p>For each stimulus and each valid camera pixel, the lookup table gives a canvas position. That position is converted to the coordinates of the CNN map (210 canvas px → 224 network px → the layer's map size), and each channel's response there is read off. Reading uses bilinear interpolation between the 4 nearest map cells, taken at the cell centres.</p>
+<p>The result, per stimulus, is one map per channel (64 or 128) on the 100×100 camera grid. The filter responses themselves are not changed; only <i>where</i> they are read from. Cortical magnification comes out automatically: near the fovea, neighbouring camera pixels read almost the same map cell, while further out they read cells far apart.</p>
+
+<h2>7. The model and how it is tested (20, 21)</h2>
+<h3>The model</h3>
+<span class="eq">predicted VSD at pixel p  =  Σ over channels c of  w<sub>c</sub> × (response of channel c read at pixel p)  +  b</span>
+<ul>
+  <li><b>The same weights are used at every pixel.</b> Only 65 numbers (block 1) or 129 (block 2) are fitted. The spatial pattern of the prediction comes entirely from the geometry; the fit decides only which filter types drive the VSD signal, and with which sign.</li>
+  <li><b>Ridge regression.</b> Least squares with a penalty on the size of the weights (strength α). The penalty stops the fit from leaning on many similar channels at once. Each channel is standardized first (mean 0, SD 1 over the training data). Every (trial, pixel) inside the fit mask counts as one data point.</li>
+  <li><b>Fit mask (2761 px)</b> = the noise-ceiling area ∩ the valid lookup-table pixels.
+    <ul><li><b>Noise-ceiling area.</b> For each of 20 stimuli, the trials are split into odd and even halves, and each half is averaged. Then, per pixel, the odd and even averages are correlated across the 20 stimuli. The area is the convex hull of all pixels with r ≥ 0.90 (4924 px). It was built from each session's maps in its own camera, without the vessel registration.</li></ul></li>
+  <li><b>Choosing the penalty α.</b> 20% of the training stimuli, with all their trials, are set aside. The α (from 0.01 to 10<sup>6</sup>) that best predicts them is kept, and the model is refitted on all training trials. This replaced an earlier automatic method that treated every pixel as an independent data point; because neighbouring pixels are strongly correlated, that method picked penalties that were too weak.</li>
+</ul>
+<h3>Options and why this one</h3>
+<ul>
+  <li><b>Separate weights for every pixel</b> (64 weights × 2761 pixels, about 177,000 numbers). This fitted the training data better but failed on new stimuli. In a run with an earlier version of the mapping (block1_prepool, 12 held-out stimuli), the trial r on held-out stimuli was 0.003, against 0.186 for the shared-weights model (training r 0.31 vs 0.19). It learned the training stimuli's maps rather than a rule that transfers.</li>
+  <li><b>No retinotopy at all</b>: every pixel has its own weights over every feature at every position, the earliest baseline. This needs hundreds of millions of numbers.</li>
+  <li><b>Shared weights with geometry</b> (current): far fewer numbers, and the geometry carries the spatial knowledge.</li>
+</ul>
+<h3>The two tests</h3>
+<ul>
+  <li><b>Held-out shapes (20).</b> 13 stimuli, each its own fold. The model is fitted on all trials of all other stimuli (from all sessions) and tested on all trials of the held-out one: 1352 test trials in total. Session 201118a is used only for training.</li>
+  <li><b>Held-out letters (21).</b> One fit on all non-letter stimuli, tested on the 6 letters of session 201118d (96 trials). No letter is ever seen during fitting, so this tests transfer to new shapes.</li>
+</ul>
+
+<h2>8. Scores and current results</h2>
+<h3>Scores (all are Pearson correlations inside the fit mask)</h3>
+<ul>
+  <li><b>trial r</b>: for one test trial, the correlation across pixels between the measured and predicted maps, averaged over trials.</li>
+  <li><b>mean-map r</b>: for one held-out stimulus, its test trials are averaged (measured, and predicted), then correlated across pixels; averaged over stimuli. Shown beside each row of the "measured vs predicted" figure.</li>
+  <li><b>pixel r (trials)</b>: for one pixel, the correlation across all test trials between measured and predicted; averaged over pixels.</li>
+  <li><b>pixel r (stimuli)</b>: for one pixel, the correlation across stimulus averages between measured and predicted; averaged over pixels.</li>
+  <li><b>noise ceiling</b>: the same per-pixel calculation, but between the odd and even halves of the data. It says how repeatable the data are, and compares with <i>pixel r (stimuli)</i>, not with mean-map r.</li>
+</ul>
+<h3>Results (20/11 Schira values, reference camera 10/07a)</h3>
+<table>
+  <tr><th>Tap</th><th class="n">Shapes trial r</th><th class="n">Shapes mean-map r</th><th class="n">Letters trial r</th><th class="n">Letters mean-map r</th><th class="n">Pixel r (stimuli) shapes / letters</th></tr>
+  <tr><td>block1_prepool</td><td class="n">0.16</td><td class="n">0.35</td><td class="n">0.19</td><td class="n">0.29</td><td class="n">−0.14 / 0.37</td></tr>
+  <tr><td>block1</td><td class="n">0.18</td><td class="n">0.40</td><td class="n">0.20</td><td class="n">0.32</td><td class="n">−0.13 / −0.12</td></tr>
+  <tr><td>block2_prepool</td><td class="n">0.26</td><td class="n">0.55</td><td class="n">0.31</td><td class="n">0.48</td><td class="n">−0.05 / 0.05</td></tr>
+  <tr><td><b>block2</b></td><td class="n">0.28</td><td class="n"><b>0.60</b></td><td class="n">0.30</td><td class="n">0.47</td><td class="n">−0.02 / 0.38</td></tr>
+  <tr><td class="muted">noise ceiling</td><td></td><td></td><td></td><td></td><td class="n muted">0.75 / 0.69</td></tr>
+</table>
+<ul>
+  <li><b>The spatial pattern within a map is predicted reasonably, best with block 2.</b> The step from block 1 to block 2 matters much more than before vs after pooling.</li>
+  <li><b>The letters' pixel r (stimuli) is unstable.</b> It rests on 6 stimuli and swings with the chosen α (10<sup>5</sup> vs 10<sup>6</sup>).</li>
+</ul>
+
+<h3>The stimulus footprint, and the scores inside it</h3>
+<p><b>Definition.</b> The <i>footprint</i> of a stimulus is the set of camera pixels where, according to the geometry, the stimulus should drive cortex. It is built in two steps:</p>
+<ol>
+  <li>Take the camera pixels whose visual-field position (from the lookup table, section 5) falls on the stimulus ink. A pixel counts if the nearest ink pixel lies within half a camera pixel of the position it looks at, so that thin lines and small points are not lost between camera pixels.</li>
+  <li>Widen this set by 6 camera pixels in every direction, to allow for the spread of the VSD response across cortex. The 6 px is a fixed choice, not fitted.</li>
+</ol>
+<p>The footprint comes only from the stimulus image and the geometry, never from the measured or predicted maps, so restricting a score to it does not pick pixels by how well they are predicted. It does depend on the Schira mapping: where the mapping is off (e.g. the triangle, section 9), the footprint is off too.</p>
+<ul>
+  <li><b>Shapes.</b> A stimulus's own footprint covers 205–951 of the 2761 fit-mask pixels (median 409). The <i>union</i> (pixels inside the footprint of at least one shape) covers 1109 pixels; the other 1652 are driven by none of the 13 shapes.</li>
+  <li><b>Letters.</b> They are larger, and their union covers practically all of their scored pixels, so for the letters "inside the footprint" is the same as the whole mask.</li>
+</ul>
+<table>
+  <tr><th>Held-out shapes</th><th class="n">Pixel r (trials) inside union</th><th class="n">… outside</th><th class="n">Pixel r (stimuli) inside union</th><th class="n">Mean-map r, whole mask</th><th class="n">Mean-map r, own footprint</th></tr>
+  <tr><td>block1_prepool</td><td class="n">0.04</td><td class="n">−0.05</td><td class="n">−0.05</td><td class="n">0.35</td><td class="n">0.33</td></tr>
+  <tr><td>block1</td><td class="n">0.05</td><td class="n">−0.05</td><td class="n">−0.02</td><td class="n">0.40</td><td class="n">0.35</td></tr>
+  <tr><td>block2_prepool</td><td class="n">0.15</td><td class="n">−0.05</td><td class="n">0.19</td><td class="n">0.55</td><td class="n">0.43</td></tr>
+  <tr><td><b>block2</b></td><td class="n">0.18</td><td class="n">−0.04</td><td class="n">0.27</td><td class="n">0.60</td><td class="n">0.43</td></tr>
+  <tr><td class="muted">noise ceiling</td><td></td><td></td><td class="n muted">0.93 (outside: 0.64)</td><td></td><td></td></tr>
+</table>
+<ul>
+  <li><b>Per-pixel scores are better inside the footprint</b> and about zero outside it. The near-zero values over the whole mask are mostly due to the many pixels that no shape drives.</li>
+  <li><b>Mean-map r is lower inside the footprint</b> (0.43 vs 0.60 for block 2). Over the whole mask, part of the correlation comes from getting "active here, quiet there" right. Inside the footprint only the finer pattern within the active area counts.</li>
+</ul>
+
+<h3>Why the noise ceiling is much higher than any model score</h3>
+<p>The noise ceiling asks, per pixel: does the response change from stimulus to stimulus in a way that repeats between the two halves of the data? Inside the shapes' footprint it does, very reliably (0.93). The best model reaches 0.27 on the same measure there. This is a real gap, not a side effect of how the scores are computed. If anything the ceiling is a slight underestimate: it correlates half-data averages with each other and is not corrected up to the full data.</p>
+<p>One measurable part of the gap is the overall response strength of each stimulus. Take, for each shape, the mean response inside its own footprint, measured and predicted (block 2 model):</p>
+<ul>
+  <li>Across the 13 shapes, the predicted strength correlates only 0.46 with the measured strength, and its spread is half the measured spread.</li>
+  <li>Measured strongest: white circle contour 0.3, white point 0.1, black circle contour 0.3. Measured weakest: black points 0.05 and 0.1, vertical bar. The model predicts the black points and the large 1.9° circle too strong.</li>
+  <li>The model cannot know contrast for the filled circles: each of those stimulus images stands for trials at 6–7 different contrasts.</li>
+</ul>
+<p class="muted">No noise ceiling has been computed for mean-map r (the spatial pattern within a map), so mean-map r currently has no ceiling to compare against; the 0.75/0.69 values compare only with pixel r (stimuli).</p>
+
+<h2>9. Known issues in the current state</h2>
+<ul>
+  <li><b>Registration:</b> see the box in section 3. The images are normalized frames; leftover errors are 2–9 px; same-day sessions disagree; the transform is rigid only.</li>
+  <li><b>Schira values:</b> one set (fitted on 20/11) is used for all sessions, May–November. Thesis values for 10/07 and 20/11 differ, which is consistent with the tissue changing over months.</li>
+  <li><b>Triangle:</b> the mapped Ø 0.8 triangle lands to the right of its measured response; the circles fit better.</li>
+  <li><b>Filled circles:</b> each stimulus id pools 6–7 contrast levels (no response at 2%, faint at 3–4%).</li>
+  <li><b>Stimulus sheets:</b> circle contour 0.3 vs 0.6 ("radius" vs "diameter" between sessions); all 29/5 sizes are marked "d/r?"; the shapes/letters background grey of 128 is assumed, not documented.</li>
+  <li><b>Reference camera:</b> 10/07a is used, while the Schira values and the 20/11 anchors come from 201118a. Switching is an open decision.</li>
+</ul>
+
+</body>
+</html>

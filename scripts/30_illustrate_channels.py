@@ -39,8 +39,8 @@ from src.paths import project_root
 
 # last conv of each tapped block in vgg16.features; the preferred pattern is optimised on its output before the ReLU
 # (after the ReLU a unit that starts silent gives no gradient)
-LAST_CONV = {"block1_prepool": 2, "block1": 2, "block2": 7, "block3": 14, "block4": 21, "block5": 28}
-RECEPTIVE_FIELD_PX = {"block1_prepool": 5, "block1": 6, "block2": 16, "block3": 44, "block4": 100, "block5": 212}
+LAST_CONV = {"block1_prepool": 2, "block1": 2, "block2_prepool": 7, "block2": 7, "block3": 14, "block4": 21, "block5": 28}
+RECEPTIVE_FIELD_PX = {"block1_prepool": 5, "block1": 6, "block2_prepool": 14, "block2": 16, "block3": 44, "block4": 100, "block5": 212}
 
 
 def _to_input(grey: torch.Tensor) -> torch.Tensor:

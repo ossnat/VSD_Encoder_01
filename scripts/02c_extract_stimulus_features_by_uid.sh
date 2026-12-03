@@ -15,7 +15,7 @@ run () {  # model_yaml layer
 }
 
 for L in layer1 layer2 layer3 layer4 avgpool; do run resnet18 "$L"; done
-for L in block1_prepool block1 block2 block3 block4 block5 avgpool block1_pool14 block1_pool7 block2_pool14 block2_pool7 block3_pool14; do run vgg16 "$L"; done
+for L in block1_prepool block1 block2_prepool block2 block3 block4 block5 avgpool block1_pool14 block1_pool7 block2_pool14 block2_pool7 block3_pool14; do run vgg16 "$L"; done
 for L in V1_pool14 V1_pool7 V2 V4; do run cornet_s "$L"; done
 run gabor_serre energy
 echo

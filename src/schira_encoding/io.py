@@ -13,6 +13,9 @@ from src.schira_encoding.lut import SchiraLUT
 from src.schira_encoding.schema import warped_feature_map_path
 from src.schira_encoding.targets import is_anchor_session, warp_target_to_anchor
 from src.schira_encoding.warp_features import warp_feature_map
+import yaml
+
+from src.session_register.matrix_transform import MatrixTransform
 from src.session_register.transform import SessionTransform
 
 
@@ -44,7 +47,9 @@ def load_session_transform(
     anchor_session: str,
     monkey: str,
     register_root: Path | None,
-) -> SessionTransform | None:
+) -> SessionTransform | MatrixTransform | None:
+    """Moving → anchor transform from ``register_root``: a script-14 rigid (``SessionTransform``) or a script-14b
+    matrix transform (``transform_class: matrix``); both warp maps with the same ``apply_to_map``."""
     if is_anchor_session(session, anchor_session):
         return None
     if register_root is None:
@@ -59,6 +64,9 @@ def load_session_transform(
         raise FileNotFoundError(
             f"Missing session registration for {session}: {yaml_path}"
         )
+    raw = yaml.safe_load(yaml_path.read_text()) or {}
+    if raw.get("transform_class") == "matrix":
+        return MatrixTransform.from_mapping(raw)
     transform, _ = SessionTransform.load_yaml(yaml_path)
     return transform
 

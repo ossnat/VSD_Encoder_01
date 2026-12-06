@@ -86,3 +86,56 @@ def test_identity_for_identical_images():
     img = _vessel_like()
     fit = register(img, img, disk_mask(radius_px=33.0), types=("rigid", "similarity"))["similarity"]
     assert fit.transform.displacement_px(disk_mask(radius_px=33.0)).max() < 0.1
+
+
+# ---------------------------------------------------------------------------------------- evaluation (raw_eval)
+from src.session_register.raw_eval import (  # noqa: E402
+    as_matrix,
+    evaluate_heldout,
+    landmark_errors,
+    patch_centres,
+    quadrant_folds,
+    residual_shifts,
+)
+
+
+def test_quadrant_folds_partition_the_mask():
+    mask = disk_mask(radius_px=35.0)
+    folds = quadrant_folds(mask)
+    assert len(folds) == 4
+    assert np.array_equal(np.sum(folds, axis=0), mask.astype(int))
+
+
+def test_as_matrix_matches_session_transform():
+    st = SessionTransform(rotation_deg=-8.0, translation_xy=(1.5, 2.5), transform_type="rigid")
+    r, c = np.array([5.0, 60.0, 90.0]), np.array([30.0, 10.0, 75.0])
+    assert np.allclose(st.apply_to_points(r, c), as_matrix(st).apply_to_points(r, c))
+
+
+def test_residual_shift_measures_a_known_offset():
+    fixed = _vessel_like()
+    mask = disk_mask(radius_px=35.0)
+    centres = patch_centres(fixed, mask)
+    assert len(centres) > 5
+    for true in (0.0, 1.5):
+        shifted = MatrixTransform.from_params("translation", [true, 0.0]).apply_to_map(fixed, order=3, cval=np.nan)
+        s = residual_shifts(fixed, shifted, centres)
+        assert abs(np.nanmedian(s) - true) < 0.25, (true, np.nanmedian(s))
+
+
+def test_landmark_errors():
+    t = MatrixTransform.from_params("translation", [1.0, -2.0])
+    moving = {"1": (10.0, 10.0), "2": (50.0, 60.0), "3": (5.0, 5.0)}
+    fixed = {"1": (11.0, 8.0), "2": (51.0, 61.0)}            # point 2 is 3 px off; point 3 not marked in fixed
+    e = landmark_errors(t, moving, fixed)
+    assert np.allclose(e, [0.0, 3.0])
+
+
+def test_heldout_prefers_truth_over_nothing():
+    fixed = _vessel_like()
+    truth = MatrixTransform.from_params("rigid", [6.0, 2.0, -1.5])
+    moving = truth.apply_to_map(fixed, inverse=True, order=3)
+    ev = evaluate_heldout(fixed, moving, disk_mask(radius_px=33.0), types=("rigid",),
+                          fixed_transforms={"none": MatrixTransform.identity()})
+    assert ev["rigid"].ncc_heldout > ev["none"].ncc_heldout
+    assert ev["rigid"].resid_px_median < 0.4

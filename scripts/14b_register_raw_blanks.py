@@ -2,12 +2,14 @@
 """Register every session onto a target session using raw blank trials (un-normalized vessel images).
 
 For each session with a raw blank file (``raw_dir``), fit the transform ladder (translation → rigid → similarity →
-affine → projective) from that session's vessel image onto the target's, and write:
+affine) from that session's vessel image onto the target's, and write:
 
     {output_dir}/{monkey}__{target}__{session}/transform__{type}.yaml   one per fitted type
     {output_dir}/{monkey}__{target}__{session}/transform.yaml           = ``selected_type``
     {output_dir}/summary.csv                                            all checks below, one row per pair × type
     {output_dir}/qc_to_target.png                                       before / after overlays per session
+    {output_dir}/evaluation.csv                                         fair comparison of the methods (below)
+    {output_dir}/eval_methods.png                                       the same, as a figure
 
 Checks in ``summary.csv`` (column ``kind``):
 
@@ -23,6 +25,13 @@ Checks in ``summary.csv`` (column ``kind``):
 ``mean_disp_px`` / ``max_disp_px``: how far the transform moves the pixels of the fit mask.
 ``extra_vs_lower_px``: mean distance between this type's and the next-lower type's mapping over the mask, i.e. what
 the extra parameters change.
+
+``evaluation.csv`` compares the methods (each fitted type on the disk; ``traced_rigid`` = script 14's vessel tracing
+run on the raw images; and the current script-14 rigid on the H5 frames, ``script14_rigid``) with
+measures that do not automatically favour more parameters (see ``src/session_register/raw_eval.py``):
+``ncc_heldout`` (fit on 3 quadrants of the disk, score on the 4th), ``resid_px_median`` (misalignment left in the
+held-out quadrant, patch by patch, in px) and ``landmark_err_px`` (hand-marked vessel branch points, when
+``landmarks_file`` exists). ``kind = same_day`` rows are pairs recorded on the same day: the floor of each measure.
 
 Example::
 
@@ -45,7 +54,9 @@ import yaml
 from src.paths import project_root, resolve_data_path
 from src.session_register.matrix_transform import TRANSFORM_TYPES, MatrixTransform
 from src.session_register.raw_blank import disk_mask, flatten_vessels, index_raw_blanks, session_image
+from src.session_register.raw_eval import as_matrix, evaluate_heldout, landmark_errors, load_landmarks
 from src.session_register.raw_fit import register, score
+from src.session_register.raw_trace import trace_session, traced_transform
 from src.session_register.transform import SessionTransform
 
 
@@ -86,6 +97,130 @@ def _overlay(fixed: np.ndarray, moving: np.ndarray, mask: np.ndarray) -> np.ndar
     return rgb
 
 
+def _load_h5(h5_root: Path, monkey: str, target: str, session: str):
+    """The current script-14 transform of ``session`` onto ``target`` as a matrix (None if missing)."""
+    if session == target:
+        return MatrixTransform.identity()
+    p = h5_root / f"{monkey}__{target}__{session}" / "transform.yaml"
+    return as_matrix(SessionTransform.load_yaml(p)[0]) if p.is_file() else None
+
+
+def _evaluate(cfg, repo, out_dir, target, monkey, img, mask, types, fit_kw, to_target, by_day, h5_root, *,
+              figures: bool, blanks: dict) -> None:
+    traced = {}
+    if cfg.get("trace_config"):
+        traced = {s: trace_session(s, trials, repo / cfg["trace_config"], flat_sigma_px=float(cfg["trace_flat_sigma_px"]),
+                                   smooth_sigma_px=float(cfg["smooth_sigma_px"]), n_chunks=int(cfg["trace_n_chunks"]),
+                                   frames=tuple(cfg["frames"]), repo=repo)
+                  for s, trials in blanks.items()}
+        print("traced stations: " + ", ".join(f"{s} ({len(t.landmarks)})" for s, t in traced.items()))
+        if figures:
+            _plot_traced(traced, out_dir / "traced_landmarks.png")
+    landmarks = load_landmarks(resolve_data_path(cfg["landmarks_file"], repo) if cfg.get("landmarks_file") else None)
+    print(f"landmarks: {', '.join(f'{s} ({len(p)})' for s, p in landmarks.items()) or 'none marked yet'}")
+    pairs = [("to_target", s, target) for s in to_target]
+    for sessions in by_day.values():
+        pairs += [("same_day", a, b) for a, b in itertools.combinations(sorted(sessions), 2)]
+    rows = []
+    for kind, mov, fix in pairs:
+        full = to_target[mov] if kind == "to_target" else register(img[fix], img[mov], mask, **fit_kw)
+        old = {}
+        h5_mov, h5_fix = _load_h5(h5_root, monkey, target, mov), _load_h5(h5_root, monkey, target, fix)
+        if h5_mov is not None and h5_fix is not None:
+            old["script14_rigid"] = h5_fix.invert().compose(h5_mov)
+        if mov in traced and fix in traced:
+            t = traced_transform(traced[mov], traced[fix])
+            if t is not None:
+                old["traced_rigid"] = t
+        ev = evaluate_heldout(img[fix], img[mov], mask, fixed_transforms=old, **fit_kw)
+        transforms = {**{k: fr.transform for k, fr in full.items()}, **old}
+        for name, e in ev.items():
+            lm = landmark_errors(transforms[name], landmarks.get(mov, {}), landmarks.get(fix, {}))
+            rows.append({"pair": f"{mov}->{fix}", "kind": kind, "method": name,
+                         "n_params": {"translation": 2, "rigid": 3, "similarity": 4, "affine": 6}.get(name, 3),
+                         "ncc_fit": round(full[name].ncc if name in full else score(img[fix], img[mov], mask,
+                                                                                     transforms[name])[0], 4),
+                         "ncc_heldout": round(e.ncc_heldout, 4), "resid_px_median": round(e.resid_px_median, 3),
+                         "resid_px_p90": round(e.resid_px_p90, 3), "n_patches": e.n_patches,
+                         "n_patches_failed": e.n_failed, "frac_failed": round(e.n_failed / max(e.n_patches, 1), 3),
+                         "landmark_err_px": round(float(lm.mean()), 3) if lm.size else np.nan,
+                         "landmark_err_max_px": round(float(lm.max()), 3) if lm.size else np.nan,
+                         "n_landmarks": int(lm.size)})
+        print(f"eval {kind} {mov}->{fix}: " + "  ".join(
+            f"{k} {e.ncc_heldout:.3f}/{e.resid_px_median:.2f}px" for k, e in ev.items()))
+    table = pd.DataFrame(rows)
+    table.to_csv(out_dir / "evaluation.csv", index=False)
+    print(f"Wrote {out_dir / 'evaluation.csv'} ({len(table)} rows)")
+    print(table.groupby(["kind", "method"], sort=False)[["ncc_fit", "ncc_heldout", "resid_px_median",
+                                                          "frac_failed", "landmark_err_px"]].median().round(3).to_string())
+    if figures:
+        _plot_eval(table, out_dir / "eval_methods.png", target)
+
+
+def _plot_traced(traced: dict, path: Path) -> None:
+    """Script-14 tracing on the raw images: the traced vessels (yellow) and the labelled stations (red)."""
+    n = len(traced)
+    ncol = min(5, n)
+    nrow = int(np.ceil(n / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(2.9 * ncol, 3.0 * nrow), squeeze=False)
+    for ax in axes.ravel():
+        ax.axis("off")
+    for ax, (s, t) in zip(axes.ravel(), traced.items()):
+        lo, hi = np.percentile(t.image, [2, 98])
+        ax.imshow(t.image, cmap="gray", vmin=lo, vmax=hi, interpolation="nearest")
+        ax.contour(t.roi, [0.5], colors="#5ac8fa", linewidths=0.6)
+        r, c = np.nonzero(t.ridge_mask)
+        ax.plot(c, r, ".", color="#ffd60a", ms=1)
+        for (y, x), (cv, k) in zip(t.landmarks, t.ids):
+            ax.plot(x, y, "+", color="#ff3b30", ms=7, mew=1.3)
+            lab = ('U', 'L')[int(cv)] if cv >= 0 else 'F'
+            ax.text(x + 1, y - 1.5, f'{lab}{k}', color='#ff3b30', fontsize=7)
+        ax.set_title(f"{s}: {len(t.landmarks)} stations", fontsize=8)
+    fig.suptitle("Script-14 vessel tracing on raw blank images (U = upper vessel, L = lower; stations matched by label)",
+                 fontsize=9)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.35 / fig.get_figheight()))
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    print(f"Wrote {path}")
+
+
+def _plot_eval(table: pd.DataFrame, path: Path, target: str) -> None:
+    names = {"translation": "disk\ntranslation", "rigid": "disk\nrigid", "similarity": "disk\nsimilarity",
+             "affine": "disk\naffine", "traced_rigid": "vessel trace\nrigid (raw)",
+             "script14_rigid": "current: trace\nrigid (H5)"}
+    methods = [m for m in names if m in set(table["method"])]
+    labels = [names[m] for m in methods]
+    metrics = [("ncc_heldout", "held-out NCC (higher = better)"),
+               ("resid_px_median", "residual shift, held out (px, lower = better)\nfailed patch = 4 px")]
+    if table["landmark_err_px"].notna().any():
+        metrics.append(("landmark_err_px", "landmark error (px, lower = better)"))
+    fig, axes = plt.subplots(1, len(metrics), figsize=(5.4 * len(metrics), 4.0), squeeze=False)
+    x = np.arange(len(methods))
+    style = {"to_target": dict(color="#2a6fb0", lw=1.0, alpha=0.55, label=f"session → {target}"),
+             "same_day": dict(color="#8c8c8c", lw=1.0, alpha=0.8, ls="--", label="same-day pair (floor)")}
+    for ax, (col, title) in zip(axes[0], metrics):
+        for kind, st in style.items():
+            sub = table[table["kind"] == kind]
+            first = True
+            for _, g in sub.groupby("pair"):
+                y = g.set_index("method")[col].reindex(methods).to_numpy(float)
+                ax.plot(x, y, marker="o", ms=3.5, **{**st, "label": st["label"] if first else None})
+                first = False
+            if kind == "to_target" and len(sub):
+                med = sub.groupby("method")[col].median().reindex(methods)
+                ax.plot(x, med.to_numpy(float), marker="D", ms=7, color="#0d2b4a", lw=0, label="median over sessions")
+        ax.set_xticks(x, labels, fontsize=7)
+        ax.set_title(title, fontsize=9)
+        ax.grid(axis="y", color="#e5e5e5", lw=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0, 0].legend(fontsize=7, frameon=False, loc="lower left")
+    fig.suptitle(f"Registration methods compared on raw blank vessels (target {target})", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    print(f"Wrote {path}")
+
+
 def main() -> None:
     repo = project_root()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -93,6 +228,7 @@ def main() -> None:
     ap.add_argument("--target", default=None, help="override target_session")
     ap.add_argument("--types", nargs="+", default=None, choices=TRANSFORM_TYPES, help="override transform_types")
     ap.add_argument("--no-figures", action="store_true")
+    ap.add_argument("--no-eval", action="store_true", help="skip the held-out / pixel-error comparison")
     args = ap.parse_args()
     cfg = yaml.safe_load(args.config.read_text())
     target = str(args.target or cfg["target_session"])
@@ -174,9 +310,30 @@ def main() -> None:
                          img[target], img[s], mask, MatrixTransform.from_params(
                              "rigid", [h5.rotation_deg, h5.dy_row, h5.dx_col]))[0], 4)})
 
+    # sessions with no raw blank file: keep their script-14 transform (copied, marked) so the pipeline finds all here
+    sources = [{"session": target, "source": "target (identity)"}]
+    sources += [{"session": s, "source": f"raw blank, {selected}"} for s in to_target]
+    if cfg.get("fallback_to_h5"):
+        for p in sorted(h5_root.glob(f"{monkey}__{target}__*/transform.yaml")):
+            s = p.parent.name.split("__")[-1]
+            if s in blanks:
+                continue
+            raw = yaml.safe_load(p.read_text()) or {}
+            raw["source"] = "script 14 (vessel landmarks on processed H5 frames): no raw blank file for this session"
+            dst = out_dir / p.parent.name / "transform.yaml"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(yaml.safe_dump(raw, sort_keys=False))
+            sources.append({"session": s, "source": "script 14 (no raw blank file)"})
+            print(f"{s}: no raw blank file, keeps the script-14 transform")
+    pd.DataFrame(sources).to_csv(out_dir / "registration_sources.csv", index=False)
+
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "summary.csv", index=False)
     print(f"Wrote {out_dir / 'summary.csv'} ({len(table)} rows)")
+
+    if not args.no_eval:
+        _evaluate(cfg, repo, out_dir, target, monkey, img, mask, types, fit_kw, to_target, by_day, h5_root,
+                  figures=not args.no_figures, blanks=blanks)
 
     if not args.no_figures and to_target:
         sessions = list(to_target)

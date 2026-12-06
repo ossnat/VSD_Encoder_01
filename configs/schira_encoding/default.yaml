@@ -27,7 +27,10 @@ paths:
   dl_features_stimuli_root: Data/VSD_Encoder_01/DL_features_stimuli
   encoding_pairs_root: Data/VSD_Encoder_01/encoding_pairs
   # Per-anchor registrations stay in Data.
-  session_register_root: Data/VSD_Encoder_01/session_register/AS_100718a
+  # Current (6/12): rigid fit of the raw blank vessel images over a 35 px disk (script 14b). Sessions with no raw blank
+  # file (201118a/c/d, 270618b) keep their script-14 transform; see registration_sources.csv in that folder.
+  # Previous: Data/VSD_Encoder_01/session_register/AS_100718a (script 14, vessel landmarks on the H5 frames).
+  session_register_root: Data/VSD_Encoder_01/session_register/RAW_100718a
 
 # Local ridge defaults (per-pixel weights on C channels only).
 ridge:

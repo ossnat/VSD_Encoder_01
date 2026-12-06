@@ -23,13 +23,30 @@ mask_radius_px: 35.0
 mask_center_rc: null               # null = image centre
 
 # Transform types fitted (each refines the one before it), and the one written as transform.yaml.
-transform_types: [translation, rigid, similarity, affine, projective]
-selected_type: similarity
+# (projective is also available but over-fits: implausible 30% scale changes.)
+transform_types: [translation, rigid, similarity, affine]
+selected_type: rigid               # the registration used by the pipeline (chosen 6/12: best held out with similarity/translation)
 max_rotation_deg: 30.0             # coarse rotation search range
 rotation_step_deg: 1.0
 
 # Transforms, summary table and QC figures. ``{target}`` is replaced by target_session.
 output_dir: Data/VSD_Encoder_01/session_register/RAW_{target}
+
+# Vessel branch points marked by hand in each session's own image (scripts/14c_mark_raw_landmarks.py).
+# Used for the landmark error in pixels; skipped while the file does not exist. Not tied to the target.
+landmarks_file: Data/VSD_Encoder_01/session_register/raw_landmarks.yaml
+
+# For comparison only: script 14's vessel tracing (2 vessels, 6 labelled stations, rigid) run on the raw images.
+# Tracing parameters come from the script-14 config; its input is the raw blank trials cut into blocks of frames,
+# flattened with a smaller sigma (with 8 px it found the vessels in only 2 of 10 sessions).
+trace_config: experiments/session_register/configs/gandalf_100718a_anchor.yaml
+trace_flat_sigma_px: 4.0
+trace_n_chunks: 10
+
+# Sessions with no raw blank file keep their script-14 transform: it is copied into the output folder as their
+# transform.yaml (marked ``source: script 14 ...``) so the pipeline finds one transform per session in one place.
+# registration_sources.csv lists which sessions use which.
+fallback_to_h5: true
 
 # For comparison: the current transforms (vessel landmarks on the processed H5 frames), when they share the target.
 h5_register_root: Data/VSD_Encoder_01/session_register/AS_{target}

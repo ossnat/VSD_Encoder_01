@@ -37,7 +37,7 @@ from scipy.ndimage import binary_dilation, distance_transform_edt, gaussian_filt
 
 from src.DL_features.schema import stimulus_map_path
 from src.encoding.schema import encoding_pairs_manifest_path
-from src.evaluation.loss_roi import resolve_loss_roi
+from src.evaluation.loss_roi import parse_loss_roi_arg, resolve_loss_roi
 from src.evaluation.mask import masked_map_summary, masked_pearson_r
 from src.evaluation.pixel_correlation import pixel_correlation_across_trials
 from src.paths import resolve_data_path
@@ -147,8 +147,8 @@ def make_run_report(run: Path, config: Path, repo: Path, spread_px: int = 6, n_t
     lut = SchiraLUT.load(lut_path(out_root, monkey, schira_set=schira_set, anchor_session=anchor,
                                   spatial_h=spatial[0], spatial_w=spatial[1], canvas_size=canvas,
                                   input_size=int(cfg.get("input_size", 224))))
-    hull, _ = resolve_loss_roi(mode="noise_ceiling_hull", mask_path=None, repo=repo, spatial_size=spatial,
-                               disk_radius=50)
+    roi_mode, roi_path = parse_loss_roi_arg(str(prm.get("loss_roi", "noise_ceiling_hull")))   # the run's own mask
+    hull, _ = resolve_loss_roi(mode=roi_mode, mask_path=roi_path, repo=repo, spatial_size=spatial, disk_radius=50)
     xy_kw = dict(repo=repo, out_root=out_root, monkey=monkey, model_slug=slug, feature_layer=layer,
                  schira_set=schira_set, anchor_session=anchor, spatial_size=spatial,
                  register_root=resolve_output_root(cfg["paths"]["session_register_root"], repo))

@@ -368,10 +368,16 @@ def load_stimulus_trial_stack(
     repo: Path,
     cfg: dict,
     spatial_size: tuple[int, int],
+    session_transforms: dict | None = None,
 ) -> np.ndarray:
-    """Load window-averaged trial maps (T, H, W), honoring window normalization."""
+    """Load window-averaged trial maps (T, H, W), honoring window normalization.
+
+    ``session_transforms`` (optional): ``{session (pairs.date): transform}``;
+    each trial map is warped onto the anchor camera with the Schira pipeline's
+    ``warp_target_to_anchor`` (order=1, cval=NaN; ``None`` = anchor/identity).
+    """
     stim_trials = stim_trials.sort_values("trial_global_id").reset_index(drop=True)
-    return load_trial_mean_maps(
+    maps = load_trial_mean_maps(
         stim_trials,
         repo=repo,
         spatial_size=spatial_size,
@@ -383,6 +389,18 @@ def load_stimulus_trial_stack(
         baseline_end_frame=int(cfg.get("baseline_end_frame", 26)),
         baseline_std_eps=float(cfg.get("baseline_std_eps", 1e-8)),
     )
+    if session_transforms is None:
+        return maps
+    from src.schira_encoding.targets import warp_target_to_anchor
+
+    sessions = stim_trials["date"].astype(str).tolist()
+    return np.stack(
+        [
+            warp_target_to_anchor(m, session_transforms[sess])
+            for m, sess in zip(maps, sessions)
+        ],
+        axis=0,
+    ).astype(np.float32)
 
 
 def half_mean_maps(trials: np.ndarray) -> tuple[np.ndarray, np.ndarray, int, int]:
@@ -519,6 +537,7 @@ def build_across_condition_half_stacks(
     cfg: dict,
     spatial_size: tuple[int, int],
     unit_col: str = "stimulus_id",
+    session_transforms: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[str], list[dict]]:
     """
     Build odd/even half-mean stacks for across-condition reliability.
@@ -539,7 +558,11 @@ def build_across_condition_half_stacks(
             print(f"SKIP {unit_id}: no trials")
             continue
         trials = load_stimulus_trial_stack(
-            unit_trials, repo=repo, cfg=cfg, spatial_size=spatial_size
+            unit_trials,
+            repo=repo,
+            cfg=cfg,
+            spatial_size=spatial_size,
+            session_transforms=session_transforms,
         )
         odd_mean, even_mean, n_odd, n_even = half_mean_maps(trials)
         if n_odd == 0 or n_even == 0:

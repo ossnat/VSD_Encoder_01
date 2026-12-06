@@ -1,0 +1,18 @@
+roi_id: global_noise_ceiling_hull__cleaned_thr0.80__reg-raw-rigid
+status: in use (configs/schira_encoding/default.yaml loss_roi, since 2026-12-06)
+role: loss_roi
+mask_npy: global_noise_ceiling_hull__cleaned_thr0.80__reg-raw-rigid__mask.npy
+source_mask: experiments/noise_ceiling_roi/across_condition/rois/global_across_condition_cleaned_hull__win_0035_0046__thr0.80__reg-raw-rigid-pairs__mask.npy
+source_yaml: experiments/noise_ceiling_roi/across_condition/rois/global_across_condition_cleaned_hull__win_0035_0046__thr0.80__reg-raw-rigid-pairs.yaml
+method: noise_ceiling_across_condition_split_half_convex_hull
+hull_variant: cleaned (8-connected components >= 50 px, 2 largest kept, then convex hull)
+reliability_threshold: 0.8
+threshold_on: r
+window_id: win_0035_0046
+normalization: none
+stimuli: all 19 non-blank stimuli in the current encoding pairs (--stimulus-source pairs)
+session_registration: Data/VSD_Encoder_01/session_register/RAW_100718a (anchor 100718a; trial maps warped before the reliability step)
+n_hull_pixels: 4234
+map_shape: [100, 100]
+replaces: global_noise_ceiling_hull__mask.npy (plain hull, r>=0.90, unregistered, August build on 20 stimuli; kept)
+reason: keeps 100% of every shape and letter footprint; the plain hull's outline was set by isolated single pixels.

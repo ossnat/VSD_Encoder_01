@@ -469,13 +469,14 @@ def build_protocol_b_folds(
     *,
     val_fraction: float = 0.2,
     seed: int = 17,
+    grouping: str = "none",
 ) -> list[tuple[FoldSpec, pd.DataFrame]]:
     """
     Protocol B — stimulus LOO.
 
     Entire stimulus_id out of train/val; all of its trials are test.
     """
-    df = attach_stimulus_ids(pairs)
+    df = attach_stimulus_ids(pairs, grouping)
     folds: list[tuple[FoldSpec, pd.DataFrame]] = []
     for i, sid in enumerate(heldout_ids):
         test = df[df["stimulus_id"] == sid].copy()

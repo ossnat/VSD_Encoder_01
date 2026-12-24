@@ -9,6 +9,11 @@ channel ridge (``global_channel_model``) uses the same rule: one penalty, chosen
 * **flattened** (ridge over CNN, V·H·W·C weights): at each camera pixel, ridge on all H·W·C raw CNN feature values.
   Solved in the dual (kernel) form, so the P × H·W·C weight matrix is never built; the predictions are identical.
   Penalty per pixel, by MSE.
+* **schira_residual** (two stages, C + V·H·W·C weights): the global channel model, then the flattened ridge on what it
+  leaves unexplained, ``y_v = Σ_c w_c x_cv + b + (F · u_v + d_v)``. Because the first stage is itself linear in the raw
+  features, this is the flattened ridge with its weights shrunk towards the Schira weights instead of towards zero.
+  The second penalty is per pixel by MSE, on residuals of a first stage fitted without the validation stimuli
+  (``fit_flat(y_select=...)``), with "no correction" as one of the choices.
 * **gain** (Schira + CNN + per-pixel gain, C + V weights): the global channel model times a gain at each pixel,
   ``y_v = g_v · Σ_c w_c x_cv + b_v``. Alternating least squares: ridge on the shared ``w`` with the gains fixed, then
   least squares for each ``g_v`` with ``w`` fixed (one number per pixel, no penalty); after each round the gains are
@@ -98,6 +103,49 @@ def fit_local(x: np.ndarray, y: np.ndarray, val_rows: np.ndarray, alphas, *, chu
     return LocalReadout(w_out, b_out, mu_out, sd_all[0, 0], a_out)
 
 
+def tie_groups(rr: np.ndarray, cc: np.ndarray, k: int) -> np.ndarray:
+    """Group id per fit pixel: its non-overlapping k×k block (grid aligned at (0, 0)). (P,) int."""
+    _, g = np.unique(np.stack([rr // k, cc // k], 1), axis=0, return_inverse=True)
+    return g.ravel()
+
+
+def _tied_weights(xs: np.ndarray, yc: np.ndarray, alphas: np.ndarray) -> np.ndarray:
+    """One ridge over all pixels of a group: xs (g, n, C) standardized, yc (g, n) centred -> (A, C)."""
+    gram = np.einsum("gnc,gnd->cd", xs, xs)
+    lam, v = np.linalg.eigh(gram)
+    vty = v.T @ np.einsum("gnc,gn->c", xs, yc)
+    return np.stack([v @ (vty / (np.maximum(lam, 0) + a)) for a in alphas])
+
+
+def fit_local_tied(x: np.ndarray, y: np.ndarray, val_rows: np.ndarray, alphas, groups: np.ndarray) -> LocalReadout:
+    """Local readout whose channel weights are shared by the pixels of each group (``tie_groups``).
+
+    Each pixel keeps its own features, its own centring (feature and target means) and so its own prediction; only
+    the weight vector is shared, fitted on all the group's pixels together (its pixels' trials stacked as samples).
+    Penalty per group, by MSE over the group's pixels on the validation rows. Same output as ``fit_local``.
+    """
+    alphas = np.asarray(alphas, np.float64)
+    n, c, p = x.shape
+    w_out = np.zeros((p, c)); b_out = np.zeros(p); mu_out = np.zeros((p, c)); a_out = np.zeros(p)
+    fit_rows = ~val_rows
+    sd_fit = _channel_sd(x[fit_rows] - x[fit_rows].mean(0, keepdims=True), 1)[None, None, :]
+    sd_all = _channel_sd(x - x.mean(0, keepdims=True), 1)[None, None, :]
+    for gid in np.unique(groups):
+        px = np.flatnonzero(groups == gid)
+        xb = np.moveaxis(x[:, :, px], 2, 0).astype(np.float64)       # (g, n, C)
+        yb = y[:, px].T.astype(np.float64)                            # (g, n)
+        mu = xb[:, fit_rows].mean(1, keepdims=True)
+        ym = yb[:, fit_rows].mean(1, keepdims=True)
+        w = _tied_weights((xb[:, fit_rows] - mu) / sd_fit, yb[:, fit_rows] - ym, alphas)      # (A, C)
+        pred = np.einsum("gnc,ac->agn", (xb[:, val_rows] - mu) / sd_fit, w) + ym[None]
+        best = int(np.argmin(((pred - yb[None, :, val_rows]) ** 2).mean((1, 2))))
+        mu = xb.mean(1, keepdims=True)
+        ym = yb.mean(1, keepdims=True)
+        w_all = _tied_weights((xb - mu) / sd_all, yb - ym, alphas[[best]])[0]
+        w_out[px] = w_all; b_out[px] = ym[:, 0]; mu_out[px] = mu[:, 0]; a_out[px] = alphas[best]
+    return LocalReadout(w_out, b_out, mu_out, sd_all[0, 0], a_out)
+
+
 def predict_local(x: np.ndarray, m: LocalReadout) -> np.ndarray:
     """x (n, C, P) -> (n, P)."""
     xs = (np.moveaxis(x, 1, 2).astype(np.float64) - m.mu[None]) / m.sd[None, None]   # (n, P, C)
@@ -142,19 +190,27 @@ def _dual_all_alphas(k: np.ndarray, yc: np.ndarray, alphas: np.ndarray) -> np.nd
     return np.stack([u @ (uty / (s + a)[:, None]) for a in alphas])
 
 
-def fit_flat(x: np.ndarray, y: np.ndarray, val_rows: np.ndarray, alphas, *, n_channels: int) -> FlatReadout:
+def fit_flat(x: np.ndarray, y: np.ndarray, val_rows: np.ndarray, alphas, *, n_channels: int,
+             y_select: np.ndarray | None = None, allow_zero: bool = False) -> FlatReadout:
     """x (n, F) float32 raw features, channel-major (F = C·H·W); y (n, P) targets; val_rows (n,) bool.
-    ``x`` is scaled in place."""
+    ``x`` is scaled in place.
+
+    ``y_select``: targets used only to choose the penalties (default ``y``). For a second stage fitted on the
+    residuals of a first model, these are the residuals of the first model fitted WITHOUT the validation rows.
+    ``allow_zero``: also offer "no weights" (alpha = inf: the prediction is the intercept) at each pixel."""
     alphas = np.asarray(alphas, np.float64)
     mu, sd = _standardize_flat(x, n_channels)
     k = _gram(x, x)
     y = y.astype(np.float64)
+    ys = y if y_select is None else y_select.astype(np.float64)
+    if allow_zero:
+        alphas = np.append(alphas, np.inf)                            # 1 / (s + inf) = 0: zero weights
     fit_rows = ~val_rows
     # 1) choose alpha per pixel on the validation stimuli (features standardized on all training trials)
-    ym = y[fit_rows].mean(0)
-    duals = _dual_all_alphas(k[np.ix_(fit_rows, fit_rows)], y[fit_rows] - ym, alphas)
+    ym = ys[fit_rows].mean(0)
+    duals = _dual_all_alphas(k[np.ix_(fit_rows, fit_rows)], ys[fit_rows] - ym, alphas)
     k_vf = k[np.ix_(val_rows, fit_rows)]
-    mse = np.stack([((k_vf @ d + ym - y[val_rows]) ** 2).mean(0) for d in duals])   # (A, P)
+    mse = np.stack([((k_vf @ d + ym - ys[val_rows]) ** 2).mean(0) for d in duals])   # (A, P)
     pick = np.argmin(mse, axis=0)
     # 2) refit on all training trials
     ym = y.mean(0)
@@ -336,19 +392,29 @@ def _fact_predict(xc: np.ndarray, a: np.ndarray, m: np.ndarray) -> np.ndarray:
 
 
 def fit_factorized(x: np.ndarray, y: np.ndarray, val_rows: np.ndarray, alphas, *, n_channels: int,
-                   n_iter_path: int = 1, n_iter_refit: int = 2, chunk: int = 32) -> FactorizedReadout:
+                   n_iter_path: int = 1, n_iter_refit: int = 2, chunk: int = 32,
+                   scale_targets: bool = False) -> FactorizedReadout:
     """x (n, F) float32 raw features, channel-major (F = C·S); y (n, P) targets; val_rows (n,) bool.
     ``x`` is scaled in place (as ``fit_flat``; features standardized on all training trials).
 
     For each chunk of pixels: walk the penalties from largest to smallest, ``n_iter_path`` ALS rounds each, each
     penalty starting from the direction of the previous maps, fitting on the non-validation rows and keeping, per
     pixel, the penalty with the lowest validation MSE and its map; then refit on all rows with each pixel's penalty,
-    ``n_iter_refit`` rounds from that map. Few rounds = an approximate alternating fit (chosen for run time)."""
+    ``n_iter_refit`` rounds from that map. Few rounds = an approximate alternating fit (chosen for run time).
+
+    ``scale_targets``: divide the centred targets by their overall s.d. before fitting (and scale the channel weights
+    back after). Unlike ridge, the penalty ``λ(|a|² + |m|²)`` acts like a penalty on the size of the weight product,
+    not its square, so its effect depends on the units of y; raw ΔF/F (~1e-4) puts the useful penalties far below
+    the shared grid. With unit-variance targets the grid means the same for every run."""
     alphas = np.sort(np.asarray(alphas, np.float64))[::-1]
     n, f = x.shape
     s = f // n_channels
     mu, sd = _standardize_flat(x, n_channels)
     y = y.astype(np.float64)
+    y_scale = 1.0
+    if scale_targets:
+        y_scale = float(np.std(y - y.mean(0))) or 1.0
+        y = y / y_scale
     p = y.shape[1]
     fit_rows = ~val_rows
     xc_f, xc_v = _to_cns(x[fit_rows], n_channels), _to_cns(x[val_rows], n_channels)
@@ -373,7 +439,7 @@ def fit_factorized(x: np.ndarray, y: np.ndarray, val_rows: np.ndarray, alphas, *
         sl = slice(lo, min(lo + chunk, p))
         a, m = _fact_als(xc, y[:, sl] - ym[sl], best_m_all[sl], best_a_all[sl], n_iter_refit)
         a_out[sl], m_out[sl] = a, m
-    return FactorizedReadout(a_out, m_out, ym, mu, sd, best_a_all)
+    return FactorizedReadout(a_out * y_scale, m_out, ym * y_scale, mu, sd, best_a_all)
 
 
 def predict_factorized(x: np.ndarray, m: FactorizedReadout, *, chunk: int = 64) -> np.ndarray:

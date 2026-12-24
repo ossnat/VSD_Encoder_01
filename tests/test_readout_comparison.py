@@ -54,6 +54,52 @@ def test_flat_dual_matches_sklearn_at_chosen_alpha():
         assert np.allclose(predict_flat(x, m)[:, j], ref.predict(xs), atol=1e-4)
 
 
+def _residual_data(seed=11, n=60, c=4, s=10, p=6):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(n, c * s)).astype(np.float32)
+    w0 = rng.normal(size=(c * s, p))                                # a first stage linear in the same features
+    y = x @ (w0 + 0.3 * rng.normal(size=w0.shape)) + rng.normal(size=(n, p))
+    val = np.zeros(n, bool)
+    val[:12] = True
+    return x, y, w0, val
+
+
+def test_residual_ridge_is_ridge_shrunk_towards_first_stage():
+    """base + ridge on residuals minimizes |y - xW|² + a |W - W_base|² (on the standardized features)."""
+    x, y, w0, val = _residual_data()
+    base = x @ w0
+    m = fit_flat(x.copy(), y - base, val, [10.0], n_channels=4)
+    got = base + predict_flat(x, m)
+    xc = (x - x.mean(0)).astype(np.float64)
+    sd = m.sd.astype(np.float64)
+    xs, prior = xc / sd, w0 * sd[:, None]
+    w = np.linalg.solve(xs.T @ xs + 10.0 * np.eye(xs.shape[1]), xs.T @ (y - y.mean(0)) + 10.0 * prior)
+    np.testing.assert_allclose(got, xs @ w + y.mean(0), atol=1e-4)
+
+
+def test_residual_ridge_limits():
+    """No correction leaves the first stage (plus an intercept); a constant first stage gives the plain ridge."""
+    x, y, w0, val = _residual_data()
+    base = x @ w0
+    m = fit_flat(x.copy(), y - base, val, [], n_channels=4, allow_zero=True)
+    assert np.isinf(m.alpha).all() and np.all(m.dual == 0)
+    np.testing.assert_allclose(base + predict_flat(x, m), base + (y - base).mean(0))
+    grid = [0.1, 1, 10, 100]
+    plain, const = fit_flat(x.copy(), y, val, grid, n_channels=4), fit_flat(x.copy(), y - 5.0, val, grid, n_channels=4)
+    assert np.array_equal(plain.alpha, const.alpha)
+    np.testing.assert_allclose(predict_flat(x, const) + 5.0, predict_flat(x, plain), atol=1e-8)
+
+
+def test_y_select_only_chooses_the_penalty():
+    x, y, _, val = _residual_data()
+    grid = [0.1, 1, 10, 100, 1000]
+    other = np.random.default_rng(0).normal(size=y.shape)
+    m = fit_flat(x.copy(), y, val, grid, n_channels=4, y_select=other)
+    assert np.array_equal(m.alpha, fit_flat(x.copy(), other, val, grid, n_channels=4).alpha)
+    one = fit_flat(x.copy(), y[:, :1], val, [m.alpha[0]], n_channels=4)
+    np.testing.assert_allclose(m.dual[:, :1], one.dual)
+
+
 def test_ceilings_equal_true_mean_predictor():
     rng = np.random.default_rng(3)
     k, p = 13, 600
@@ -97,6 +143,24 @@ def test_factorized_recovers_simulated_rank1_model():
     m = fit_factorized(x[:n].copy(), y[:n], val, np.logspace(-2, 4, 7), n_channels=c, chunk=2,
                        n_iter_path=3, n_iter_refit=8)
     assert _r(predict_factorized(x[n:], m), y[n:]) > 0.98
+
+
+def test_factorized_scale_targets_makes_fit_unit_free():
+    """Targets in ΔF/F-like units (1e-4): with scaled targets the fit and its predictions match the unit-scale fit."""
+    rng = np.random.default_rng(7)
+    n, c, s, p = 300, 4, 9, 5
+    x = rng.normal(size=(n + 60, c * s)).astype(np.float32)
+    a, mm = rng.normal(size=(p, c)), rng.normal(size=(p, s))
+    wt = np.einsum("pc,ps->pcs", a, mm).reshape(p, -1)
+    y = x @ wt.T + 0.1 * rng.normal(size=(n + 60, p))
+    val = np.zeros(n, bool)
+    val[:60] = True
+    kw = dict(n_channels=c, chunk=2, n_iter_path=3, n_iter_refit=8, scale_targets=True)
+    m1 = fit_factorized(x[:n].copy(), y[:n], val, np.logspace(-2, 4, 7), **kw)
+    m2 = fit_factorized(x[:n].copy(), 1e-4 * y[:n], val, np.logspace(-2, 4, 7), **kw)
+    assert np.array_equal(m1.alpha, m2.alpha)
+    np.testing.assert_allclose(1e4 * predict_factorized(x[n:], m2), predict_factorized(x[n:], m1), rtol=1e-3, atol=1e-3)
+    assert _r(predict_factorized(x[n:], m2), y[n:]) > 0.98
 
 
 def test_factorized_als_objective_does_not_increase():

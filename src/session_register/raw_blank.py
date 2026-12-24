@@ -55,6 +55,9 @@ def index_raw_blanks(raw_dir: str | Path, *, frames: tuple[int, int] = (1, 256),
     out: dict[str, list[RawBlank]] = {}
     for p in sorted(Path(raw_dir).glob("*.mat")):
         rb = load_raw_blank(p, frames=frames, year=year)
+        dup = [t for t in out.get(rb.session, []) if t.trial_id == rb.trial_id]
+        if dup:
+            raise ValueError(f"{rb.session} trial {rb.trial_id} appears twice: {dup[0].path.name} and {p.name}")
         out.setdefault(rb.session, []).append(rb)
     return {s: sorted(v, key=lambda r: r.trial_id) for s, v in sorted(out.items())}
 

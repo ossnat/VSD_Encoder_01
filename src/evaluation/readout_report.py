@@ -28,11 +28,12 @@ READOUT_LABELS = {
     "local": "Schira + CNN, local ridge (V·C)",
     "flattened": "ridge over CNN, flattened (V·H·W·C)",
     "gain": "Schira + CNN + per-pixel gain (C+V)",
+    "schira_residual": "C+1, then ridge over CNN on its residuals",
     "factorized": "CNN, per-pixel channel × spatial map (V·(H·W+C))",
     "mean_map": "baseline: average training map, no image (pixel r's not meaningful)",
 }
 COLORS = {"global": "#2a78d6", "local": "#e07b39", "flattened": "#4f9a5b", "gain": "#7b5bd6",
-          "factorized": "#c2477a", "mean_map": "#8e8e93"}
+          "factorized": "#c2477a", "mean_map": "#8e8e93", "schira_residual": "#1b1b1f"}
 
 
 def load_predictions(run: Path):

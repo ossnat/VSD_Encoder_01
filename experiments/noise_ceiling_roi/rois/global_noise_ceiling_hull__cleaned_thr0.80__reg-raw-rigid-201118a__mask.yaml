@@ -1,0 +1,19 @@
+roi_id: global_noise_ceiling_hull__cleaned_thr0.80__reg-raw-rigid-201118a
+status: in use (configs/schira_encoding/default.yaml loss_roi, since 2026-12-20)
+role: loss_roi
+mask_npy: global_noise_ceiling_hull__cleaned_thr0.80__reg-raw-rigid-201118a__mask.npy
+source_mask: experiments/noise_ceiling_roi/across_condition/rois/global_across_condition_cleaned_hull__win_0035_0046__thr0.80__reg-raw-rigid-201118a-pairs__mask.npy
+source_yaml: experiments/noise_ceiling_roi/across_condition/rois/global_across_condition_cleaned_hull__win_0035_0046__thr0.80__reg-raw-rigid-201118a-pairs.yaml
+method: noise_ceiling_across_condition_split_half_convex_hull
+hull_variant: cleaned (8-connected components >= 50 px, 2 largest kept, then convex hull)
+reliability_threshold: 0.8
+threshold_on: r
+window_id: win_0035_0046
+normalization: none
+stimuli: all 19 non-blank stimuli in the current encoding pairs (--stimulus-source pairs)
+session_registration: Data/VSD_Encoder_01/session_register/RAW_201118a (anchor 201118a; trial maps warped before the reliability step)
+sessions_excluded: [270618b]   # no raw blank yet (configs/schira_encoding/default.yaml exclude_sessions)
+n_hull_pixels: 3956
+map_shape: [100, 100]
+replaces: global_noise_ceiling_hull__cleaned_thr0.80__reg-raw-rigid__mask.npy (same recipe on the 100718a grid; kept)
+note: stricter hulls (thr 0.85 = 3438 px, 0.90 = 2992 px) are in across_condition/rois/ for the planned smaller-hull test.

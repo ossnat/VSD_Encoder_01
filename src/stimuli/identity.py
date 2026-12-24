@@ -53,8 +53,25 @@ def stimulus_id_from_row(row: pd.Series | dict[str, Any]) -> str | None:
     return f"{color}_{shape}_{size}"
 
 
-def attach_stimulus_ids(df: pd.DataFrame) -> pd.DataFrame:
+STIMULUS_GROUPINGS = ("none", "contrast")
+
+
+def group_stimulus_id(stimulus_id: str | None, grouping: str = "none") -> str | None:
+    """Stimulus id under a grouping. ``contrast``: the colour is dropped, so every grey level and both polarities of
+    one shape and size are one stimulus (``black_filled_circle_0.3``, ``white_filled_circle_0.3`` ->
+    ``filled_circle_0.3``). ``none``: unchanged. Position is in neither id (every shape here has one position)."""
+    if grouping not in STIMULUS_GROUPINGS:
+        raise ValueError(f"stimulus grouping must be one of {STIMULUS_GROUPINGS}, got {grouping!r}")
+    if grouping == "none" or stimulus_id is None:
+        return stimulus_id
+    return "_".join(t for t in str(stimulus_id).split("_") if t not in ("black", "white"))
+
+
+def attach_stimulus_ids(df: pd.DataFrame, grouping: str = "none") -> pd.DataFrame:
     """Return a copy with a ``stimulus_id`` column derived from row fields.
+
+    With a ``grouping`` (``group_stimulus_id``) ``stimulus_id`` is the group, and ``stimulus_variant`` keeps the
+    ungrouped id.
 
     Always recomputes ``stimulus_id`` so legacy bar rows with ``size_deg=0.3``
     map to ``black_bar_*_1``.
@@ -65,6 +82,9 @@ def attach_stimulus_ids(df: pd.DataFrame) -> pd.DataFrame:
         if bar_mask.any():
             out.loc[bar_mask, "size_deg"] = CANONICAL_BAR_LENGTH_DEG
     out["stimulus_id"] = out.apply(stimulus_id_from_row, axis=1)
+    if grouping != "none":
+        out["stimulus_variant"] = out["stimulus_id"]
+        out["stimulus_id"] = [group_stimulus_id(s, grouping) for s in out["stimulus_id"]]
     return out
 
 

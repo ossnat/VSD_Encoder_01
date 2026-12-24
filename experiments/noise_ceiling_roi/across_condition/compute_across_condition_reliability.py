@@ -537,6 +537,15 @@ def main() -> None:
         help=f"Anchor session (default: anchor_session in {SCHIRA_CONFIG.name}).",
     )
     parser.add_argument(
+        "--exclude-sessions",
+        nargs="*",
+        default=None,
+        help=(
+            "Sessions (pairs.date) left out entirely. Default: exclude_sessions in "
+            f"{SCHIRA_CONFIG.name} when --session-register-root is given, else none."
+        ),
+    )
+    parser.add_argument(
         "--output-tag",
         type=str,
         default=None,
@@ -582,6 +591,15 @@ def main() -> None:
     )
 
     pairs = load_pairs(cfg, repo)
+    excluded_sessions = (
+        list(args.exclude_sessions)
+        if args.exclude_sessions is not None
+        else (list(_load_yaml(SCHIRA_CONFIG).get("exclude_sessions") or []) if register_root is not None else [])
+    )
+    if excluded_sessions:
+        n0 = len(pairs)
+        pairs = pairs[~pairs["date"].astype(str).isin(excluded_sessions)].copy()
+        print(f"Excluded sessions: {excluded_sessions} ({n0 - len(pairs)} trials)")
     if args.stimulus_source == "pairs":
         blank_ids = set(blank_pairs_from_encoding(pairs)["stimulus_id"].astype(str))
         stimulus_ids = sorted(set(pairs["stimulus_id"].astype(str)) - blank_ids)
@@ -629,6 +647,7 @@ def main() -> None:
                 "warp_order": 1,
                 "warp_cval": "nan",
                 "warped_unit": "per-trial window-mean map (before odd/even means)",
+                "sessions_excluded": excluded_sessions,
                 "sessions_warped": [
                     s for s, t in session_transforms.items() if t is not None
                 ],

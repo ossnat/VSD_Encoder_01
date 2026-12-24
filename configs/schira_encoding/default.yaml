@@ -8,8 +8,12 @@
 
 monkey: gandalf
 schira_config: configs/schira/revised.yaml
-schira_set: "revised_100718"
-anchor_session: "100718a"
+# Since 20/12: anchor 201118a for both Schira and registration. The 20/11 Schira values (a, α, r) and the 20/11 day
+# anchors were fitted on the 201118a camera, and every session is now registered onto that camera (script 14b,
+# RAW_201118a). Previous default: schira_set revised_100718, anchor 100718a, RAW_100718a (outputs kept, in their own
+# ``__anchor-100718a`` folders).
+schira_set: "revised_201118"
+anchor_session: "201118a"
 
 spatial_size: [100, 100]
 input_size: 224
@@ -27,10 +31,22 @@ paths:
   dl_features_stimuli_root: Data/VSD_Encoder_01/DL_features_stimuli
   encoding_pairs_root: Data/VSD_Encoder_01/encoding_pairs
   # Per-anchor registrations stay in Data.
-  # Current (6/12): rigid fit of the raw blank vessel images over a 35 px disk (script 14b). Sessions with no raw blank
-  # file (201118a/c/d, 270618b) keep their script-14 transform; see registration_sources.csv in that folder.
-  # Previous: Data/VSD_Encoder_01/session_register/AS_100718a (script 14, vessel landmarks on the H5 frames).
-  session_register_root: Data/VSD_Encoder_01/session_register/RAW_100718a
+  # Current (20/12): rigid fit of the raw blank vessel images over a 35 px disk (script 14b) onto 201118a, fitted on
+  # each session's first blank trial. 270618b (no raw blank file) is chained: script 14 onto 100718a, then the raw
+  # fit 100718a -> 201118a; see registration_sources.csv in that folder.
+  # Previous: RAW_100718a (raw blanks onto 100718a, 6/12); AS_100718a (script 14, vessel landmarks on the H5 frames).
+  session_register_root: Data/VSD_Encoder_01/session_register/RAW_201118a
+
+# Sessions left out of everything (fit mask, readouts): their registration onto the anchor is not trusted.
+# 270618b (20/12): no raw blank file yet; its only route onto 201118a (script 14 to 100718a, then 100718a -> 201118a)
+# disagrees with the direct raw-blank fit by 3-13 px on the sessions that have both. Remove once its blank arrives.
+exclude_sessions: [270618b]
+
+# What counts as one stimulus in script 35 (folds, the penalty's validation split, scores). Override: --stimulus-grouping.
+#   contrast: every grey level and both polarities (black / white) of one shape and size, i.e. all variants at the same
+#             location, are one stimulus: held out together, never split between training and test. 12 shapes -> 9.
+#   none:     black and white are separate stimuli (all script-35 runs before 23/12/2026).
+stimulus_grouping: contrast
 
 # Local ridge defaults (per-pixel weights on C channels only).
 ridge:
@@ -52,7 +68,8 @@ global_channel_ridge:
 # Fit + masked metrics: same named ROI as flatten LOO (not the old circle r=50).
 # Intersected with LUT.valid at train time.
 # Alias: none | disk | box_union | noise_ceiling_hull | path/to/mask.npy
-# Current (6/12): cleaned convex hull (components >= 50 px, 2 largest) of the pixels with across-condition split-half
-# r >= 0.80, built on registered trial maps (RAW_100718a) from all 19 current stimuli; keeps 100% of every shape and
-# letter footprint. Previous: noise_ceiling_hull (plain hull, r >= 0.90, unregistered, August build).
-loss_roi: experiments/noise_ceiling_roi/rois/global_noise_ceiling_hull__cleaned_thr0.80__reg-raw-rigid__mask.npy
+# Current (20/12): cleaned convex hull (components >= 50 px, 2 largest) of the pixels with across-condition split-half
+# r >= 0.80, built on trial maps registered onto 201118a (RAW_201118a, 270618b excluded), all 19 current stimuli;
+# 3956 px. Previous: the same recipe on RAW_100718a (…__reg-raw-rigid__mask.npy, 4234 px, 6/12); before that
+# noise_ceiling_hull (plain hull, r >= 0.90, unregistered, August build).
+loss_roi: experiments/noise_ceiling_roi/rois/global_noise_ceiling_hull__cleaned_thr0.80__reg-raw-rigid-201118a__mask.npy

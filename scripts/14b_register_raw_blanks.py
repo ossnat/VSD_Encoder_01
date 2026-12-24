@@ -19,6 +19,12 @@ Checks in ``summary.csv`` (column ``kind``):
                  not move within a day, so this should be close to the identity).
 * ``via_target`` same-day pair through the target: ``T(b→target)⁻¹ ∘ T(a→target)``, compared with the direct fit
                  (column ``mean_diff_px``: how far the two disagree; a consistency check of the registration).
+* ``heldout_trial`` (with ``fit_trials: first``) each further blank trial of a session, fitted onto the target
+                 on its own and compared with the session's transform (``mean_diff_px``); for the target itself the
+                 fit transform is the identity. ``ncc_with_fit_transform``: the held-out trial scored with the
+                 session's transform.
+* ``via_chain``  (with ``fallback_via``) script 14 onto the via session, then the raw-blank fit via → target, against
+                 the direct raw-blank fit (``mean_diff_px``): the error of the chain used for sessions with no blank.
 * ``vs_h5``      the current transform (vessel landmarks on the processed H5 frames, script 14) compared with the
                  raw-blank fit of the same type family (``mean_diff_px``), when both share the target.
 
@@ -247,7 +253,12 @@ def main() -> None:
         raise SystemExit(f"No raw blank file for the target session {target} in {cfg['raw_dir']}")
 
     prep = dict(flat_sigma_px=float(cfg["flat_sigma_px"]), smooth_sigma_px=float(cfg["smooth_sigma_px"]))
-    img = {s: flatten_vessels(session_image(v), **prep) for s, v in blanks.items()}
+    # fit_trials: all = mean over all blank trials; first = the first trial only (lowest id), the others held out
+    fit_on = str(cfg.get("fit_trials", "all"))
+    if fit_on not in ("all", "first"):
+        raise SystemExit(f"fit_trials must be 'all' or 'first', got {fit_on!r}")
+    fit_trials = {s: (v[:1] if fit_on == "first" else v) for s, v in blanks.items()}
+    img = {s: flatten_vessels(session_image(fit_trials[s]), **prep) for s, v in blanks.items()}
     center = cfg.get("mask_center_rc")
     mask = disk_mask(img[target].shape, radius_px=float(cfg["mask_radius_px"]),
                      center_rc=tuple(center) if center else None)
@@ -263,7 +274,8 @@ def main() -> None:
         to_target[s] = fits
         pair_dir = out_dir / f"{monkey}__{target}__{s}"
         meta = {"fixed_session": target, "moving_session": s, "monkey": monkey, "source": "raw blank trials",
-                "trials_fixed": [t.trial_id for t in blanks[target]], "trials_moving": [t.trial_id for t in blanks[s]],
+                "trials_fixed": [t.trial_id for t in fit_trials[target]],
+                "trials_moving": [t.trial_id for t in fit_trials[s]],
                 "frames": list(cfg["frames"]), **prep, "mask_radius_px": float(cfg["mask_radius_px"])}
         for kind_t, fr in fits.items():
             fr.transform.save_yaml(pair_dir / f"transform__{kind_t}.yaml", extra={**meta, "ncc": fr.ncc})
@@ -278,6 +290,20 @@ def main() -> None:
         a, b = (flatten_vessels(t.image, **prep) for t in trials[:2])
         fits = register(a, b, mask, **fit_kw)
         rows += _rows(f"{s}#{trials[1].trial_id}->{s}#{trials[0].trial_id}", "self", fits, a, b, mask)
+
+    # held-out trials: each further trial fitted onto the target on its own, against the session's transform
+    if fit_on == "first":
+        for s, trials in blanks.items():
+            ref = to_target[s][selected].transform if s != target else MatrixTransform.identity(img[target].shape)
+            for t in trials[1:]:
+                h = flatten_vessels(t.image, **prep)
+                fh = register(img[target], h, mask, **fit_kw)[selected]
+                rows.append({"pair": f"{s}#{t.trial_id}->{target}#{fit_trials[target][0].trial_id}",
+                             "kind": "heldout_trial", "type": selected, "ncc": round(fh.ncc, 4),
+                             "ncc_with_fit_transform": round(score(img[target], h, mask, ref)[0], 4),
+                             "mean_diff_px": round(_mean_diff(fh.transform, ref, mask), 3),
+                             **{k: round(v, 4) for k, v in fh.transform.summary().items()}})
+                print(f"held-out {s}#{t.trial_id}: {rows[-1]['mean_diff_px']:.3f} px from the fit-trial transform")
 
     # same day: direct fit, and the same pair through the target
     by_day: dict[str, list[str]] = {}
@@ -313,6 +339,32 @@ def main() -> None:
     # sessions with no raw blank file: keep their script-14 transform (copied, marked) so the pipeline finds all here
     sources = [{"session": target, "source": "target (identity)"}]
     sources += [{"session": s, "source": f"raw blank, {selected}"} for s in to_target]
+    # ... or, when script 14 never used this target: script 14 onto ``fallback_via.session``, then the raw-blank fit
+    # of that session onto the target (T = R(via -> target) ∘ S14(s -> via))
+    via_cfg = cfg.get("fallback_via") or {}
+    if via_cfg and str(via_cfg["session"]) in to_target:
+        via = str(via_cfg["session"])
+        via_root = _path(via_cfg["h5_root"], repo, via)
+        r_via = to_target[via][selected].transform
+        for p in sorted(via_root.glob(f"{monkey}__{via}__*/transform.yaml")):
+            s = p.parent.name.split("__")[-1]
+            chain = r_via.compose(as_matrix(SessionTransform.load_yaml(p)[0]))
+            if s in to_target:                       # a direct fit exists: score the chain against it
+                rows.append({"pair": f"{s}->{via}->{target}", "kind": "via_chain", "type": selected,
+                             "mean_diff_px": round(_mean_diff(chain, to_target[s][selected].transform, mask), 3),
+                             "ncc": round(score(img[target], img[s], mask, chain)[0], 4)})
+                continue
+            if s in blanks or s == target:
+                continue
+            chain.save_yaml(out_dir / f"{monkey}__{target}__{s}" / "transform.yaml", extra={
+                "fixed_session": target, "moving_session": s, "monkey": monkey,
+                "source": f"no raw blank file: script 14 ({s} -> {via}, {via_root.name}), "
+                          f"then raw blank {selected} ({via} -> {target})"})
+            sources.append({"session": s, "source": f"script 14 to {via}, then raw blank {via} -> {target}"})
+            print(f"{s}: no raw blank file, chained through {via}")
+        chk = [r["mean_diff_px"] for r in rows if r.get("kind") == "via_chain"]
+        if chk:
+            print(f"chain check on sessions with a direct fit: median {np.median(chk):.2f} px, max {max(chk):.2f} px")
     if cfg.get("fallback_to_h5"):
         for p in sorted(h5_root.glob(f"{monkey}__{target}__*/transform.yaml")):
             s = p.parent.name.split("__")[-1]

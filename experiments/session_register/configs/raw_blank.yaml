@@ -2,17 +2,24 @@
 #
 #   scripts/py scripts/14b_register_raw_blanks.py --config experiments/session_register/configs/raw_blank.yaml
 #
-# Every session that has a raw blank file is registered onto ``target_session``. Set it to 201118a once that
-# session's blank file is in ``raw_dir``; nothing else needs to change.
+# Every session that has a raw blank file is registered onto ``target_session``.
+# Since 20/12: target 201118a, the camera the 20/11 Schira values and anchors were fitted on (registration and Schira
+# now share one reference). The 20/11 blank trials were copied from combined_201118/Combined20Nov{A,C,D}/ into raw_dir
+# with the session added to the file name. Previous target: 100718a (output RAW_100718a, kept).
 
 monkey: gandalf
-target_session: 100718a           # registration target (reference camera); planned: 201118a
+target_session: 201118a           # registration target (reference camera); was 100718a until 20/12
 raw_dir: Data/VSD_Encoder_01/MP_based_blank_per_session
 year: "18"                         # struct ``date`` is DDMM; the year is added to form the session name
 
 # Image: mean raw counts over these frames (half-open). Frame 0 is empty; a blank trial has no stimulus,
-# so all other frames show the same static vessels.
-frames: [1, 256]
+# so all other frames show the same static vessels. Frame 1 is ~30% brighter than the rest in the 20/11 files, so
+# the mean starts at frame 2 (since 20/12; was [1, 256]).
+frames: [2, 256]
+
+# Which blank trials make a session's vessel image: all = their mean; first = the first trial only (lowest trial id),
+# the others are held out and fitted on their own as a check (``kind = heldout_trial`` in summary.csv).
+fit_trials: first
 
 # Vessel image: ratio high-pass against the illumination fall-off, then a light blur.
 flat_sigma_px: 8.0
@@ -47,6 +54,13 @@ trace_n_chunks: 10
 # transform.yaml (marked ``source: script 14 ...``) so the pipeline finds one transform per session in one place.
 # registration_sources.csv lists which sessions use which.
 fallback_to_h5: true
+
+# When script 14 never registered onto this target (no AS_{target} folder): chain script 14 onto ``session`` with the
+# raw-blank fit of that session onto the target. Used for 270618b (no raw blank file yet). ``kind = via_chain`` in
+# summary.csv scores the chain against the direct fit on the sessions that have both.
+fallback_via:
+  session: 100718a
+  h5_root: Data/VSD_Encoder_01/session_register/AS_100718a   # script-14 transforms onto that session
 
 # For comparison: the current transforms (vessel landmarks on the processed H5 frames), when they share the target.
 h5_register_root: Data/VSD_Encoder_01/session_register/AS_{target}

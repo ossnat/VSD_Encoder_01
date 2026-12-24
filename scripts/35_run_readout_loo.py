@@ -5,6 +5,8 @@ Readouts (``--readout``):
   global     Schira + CNN, global channel ridge: one weight per channel shared by all pixels (C + 1 parameters)
   local      Schira + CNN, local ridge: own channel weights at every pixel (V·C)
   flattened  ridge over the raw CNN features, no Schira: own weight per feature at every pixel (V·H·W·C)
+  schira_residual  two stages: the global readout, then the flattened ridge on its residuals (C + V·H·W·C).
+             Also saves the first stage's test predictions (``yhat_base``, ``yhat_base_train_mean``)
   gain       Schira + CNN + per-pixel gain: the global channel weights times one gain per pixel (C + V)
   factorized raw CNN features, no Schira: per pixel a channel vector times a spatial map over the feature map
              (V·(H·W + C)); a rank-1 version of the flattened weights
@@ -21,7 +23,8 @@ Same for every readout:
   * the same raw CNN maps (``dl_features_stimuli_root``); Schira readouts use them warped onto the camera
 
 Writes ``params.yaml``, ``fit_pixels.npy``, ``folds.csv`` and ``predictions/<fold>.npz`` (measured and predicted test
-trials on the fit pixels), then the shared report (``src/evaluation/readout_report.py``, also script 36).
+trials on the fit pixels, plus the per-pixel means over the fold's training trials of the measured maps and of the
+model's predictions, used to give every readout the same per-pixel intercept in ``model_comparison``), then the shared report (``src/evaluation/readout_report.py``, also script 36).
 
 Example::
 
@@ -45,6 +48,7 @@ from src.encoding.schema import encoding_pairs_manifest_path
 from src.evaluation.loss_roi import parse_loss_roi_arg, resolve_loss_roi
 from src.evaluation.readout_report import report_run
 from src.loo.folds import (
+    FoldSpec,
     build_protocol_b_folds,
     expand_stimulus_id_patterns,
     load_heldout_config,
@@ -52,6 +56,7 @@ from src.loo.folds import (
 )
 from src.paths import project_root, resolve_data_path
 from src.schira_encoding.global_channel_model import (
+    fit_global_channel_ridge,
     fit_with_alpha_selection,
     predict_global_channel_ridge,
     stimulus_val_rows,
@@ -63,16 +68,18 @@ from src.schira_encoding.readouts import (
     fit_flat,
     fit_gain,
     fit_local,
+    fit_local_tied,
     predict_factorized,
     predict_flat,
     predict_gain,
     predict_local,
+    tie_groups,
 )
 from src.schira_encoding.schema import lut_path
 from src.schira_encoding.targets import warp_target_to_anchor
-from src.stimuli.identity import attach_stimulus_ids
+from src.stimuli.identity import STIMULUS_GROUPINGS, attach_stimulus_ids, group_stimulus_id
 
-READOUTS = ("global", "local", "flattened", "gain", "factorized", "mean_map")
+READOUTS = ("global", "local", "flattened", "gain", "factorized", "schira_residual", "mean_map")
 
 
 def _yaml(p: Path) -> dict:
@@ -97,6 +104,22 @@ def flat_features(df: pd.DataFrame, *, features_root, monkey, slug, layer) -> np
     return np.stack([uniq[k] for k in keys])
 
 
+def schira_xy_on_pixels(df: pd.DataFrame, rr, cc, *, chunk: int = 150, **xy_kw) -> tuple[np.ndarray, np.ndarray]:
+    """``build_schira_xy`` cut to the fit pixels, a few trials at a time (memory): x (n, C, 1, P), y (n, 1, P)."""
+    xs, ys = [], []
+    for lo in range(0, len(df), chunk):
+        x, y = build_schira_xy(df.iloc[lo:lo + chunk].reset_index(drop=True), **xy_kw)
+        xs.append(x[:, :, rr, cc][:, :, None])
+        ys.append(y[:, rr, cc][:, None])
+    return np.concatenate(xs), np.concatenate(ys)
+
+
+def global_predictions(x: np.ndarray, model, *, chunk: int = 100) -> np.ndarray:
+    """Global readout fitted on (n, C, 1, P) features, a few trials at a time (memory) -> (n, P)."""
+    return np.concatenate([predict_global_channel_ridge(x[lo:lo + chunk], model)[:, 0]
+                           for lo in range(0, len(x), chunk)]).astype(np.float64)
+
+
 def main() -> None:
     repo = project_root()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -109,6 +132,22 @@ def main() -> None:
     ap.add_argument("--loss-roi", default=None, help="default: loss_roi of --config")
     ap.add_argument("--run-tag", required=True)
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--exclude-sessions", nargs="*", default=None,
+                    help="sessions (pairs.date) dropped entirely; default: exclude_sessions of --config")
+    ap.add_argument("--exclude-stimuli", nargs="*", default=None,
+                    help="stimulus ids or patterns (e.g. 'letter_*') dropped from the data entirely: never trained on")
+    ap.add_argument("--stimulus-grouping", choices=STIMULUS_GROUPINGS, default=None,
+                    help="default: stimulus_grouping of --config. contrast: all grey levels and both polarities of a shape are one stimulus, in the folds, the penalty's validation split and the scores")
+    ap.add_argument("--test-group", nargs="*", default=None,
+                    help="instead of leave-one-stimulus-out: ONE fold testing on these stimulus ids / patterns (e.g. 'letter_*') and training on every other stimulus left after --exclude-stimuli; the held-out YAML's train_only_sessions are still kept out of the test")
+    ap.add_argument("--group-name", default="group", help="fold name for --test-group")
+    ap.add_argument("--tie-bins", type=int, default=1,
+                    help="local: share channel weights within k×k pixel blocks (each pixel keeps its own features and prediction); 1 = off")
+    ap.add_argument("--fact-full-grid", action="store_true", help="factorized: all 13 penalties (default every third)")
+    ap.add_argument("--fact-rounds", type=int, nargs=2, default=(1, 2), metavar=("PATH", "REFIT"),
+                    help="factorized: ALS rounds per penalty on the path, and for the refit")
+    ap.add_argument("--fact-scale-targets", action="store_true",
+                    help="factorized: fit on targets divided by their overall s.d. (penalty independent of units)")
     args = ap.parse_args()
 
     cfg = _yaml(args.config)
@@ -129,7 +168,7 @@ def main() -> None:
     # One grid for every readout, wide enough that no readout's choice is held at an edge (the flattened readout,
     # with ~10^5 features per trial, needs penalties far above the config grid's 1e6). folds.csv logs edge hits.
     alphas = np.logspace(-2, 10, 13)
-    if args.readout == "factorized":      # run time: every third value of the shared grid (1e-2, 1e1, ..., 1e10)
+    if args.readout == "factorized" and not args.fact_full_grid:   # run time: every third value (1e-2, 1e1, ..., 1e10)
         alphas = alphas[::3]
     val_fraction, val_seed = float(gcr.get("alpha_val_fraction", 0.2)), int(gcr.get("alpha_val_seed", 17))
 
@@ -137,14 +176,50 @@ def main() -> None:
     pairs = pd.read_parquet(encoding_pairs_manifest_path(
         resolve_data_path(cfg["paths"]["encoding_pairs_root"], repo), monkey, window_id))
     pairs = attach_stimulus_ids(pairs[pairs.nc_exists & pairs.stimulus_exists].copy())
+    excluded_sessions = [str(s) for s in (args.exclude_sessions if args.exclude_sessions is not None
+                                          else (cfg.get("exclude_sessions") or []))]
+    if excluded_sessions:
+        n0 = len(pairs)
+        pairs = pairs[~pairs.date.astype(str).isin(excluded_sessions)].copy()
+        print(f"Excluded sessions (config exclude_sessions): {excluded_sessions}, {n0 - len(pairs)} trials")
+    excluded: list[str] = []
+    if args.exclude_stimuli:
+        excluded = expand_stimulus_id_patterns(list(args.exclude_stimuli),
+                                               available_ids=sorted(pairs.stimulus_id.astype(str).unique()))
+        pairs = pairs[~pairs.stimulus_id.astype(str).isin(excluded)].copy()
+        print(f"Excluded from the data (never trained on): {excluded}")
     held = load_heldout_config(args.heldout)
+    # Held-out ids / patterns are written with ungrouped ids: expand them on those, then map them to their groups.
+    grouping = str(args.stimulus_grouping or cfg.get("stimulus_grouping", "none"))
+    print(f"Stimulus grouping: {grouping}")
+
+    def to_groups(ids: list[str]) -> list[str]:
+        return list(dict.fromkeys(group_stimulus_id(s, grouping) for s in ids))
+
     available = sorted(pairs.stimulus_id.astype(str).unique())
     heldout_ids = [s for s in expand_stimulus_id_patterns(list(args.stimuli or held.stimulus_ids),
                                                           available_ids=available) if s in set(available)]
-    folds = strip_train_only_from_protocol_b_test(build_protocol_b_folds(pairs, heldout_ids),
-                                                  held.train_only_sessions)
-    folds = [(replace(spec, protocol="stimulus", fold_id=f"stimulus__{spec.heldout_stimulus_id}"), df)
-             for spec, df in folds]
+    heldout_ids = to_groups(heldout_ids)
+    if args.test_group:
+        heldout_ids = to_groups(expand_stimulus_id_patterns(list(args.test_group), available_ids=available))
+        pairs = attach_stimulus_ids(pairs, grouping)
+        is_test = pairs.stimulus_id.astype(str).isin(heldout_ids)
+        skip = pairs.date.astype(str).isin([str(d) for d in held.train_only_sessions])
+        fold_df = pd.concat([pairs[~is_test].assign(loo_split="train"),
+                             pairs[is_test & ~skip].assign(loo_split="test")], ignore_index=True)
+        n_tr, n_te = int((fold_df.loo_split == "train").sum()), int((fold_df.loo_split == "test").sum())
+        folds = [(FoldSpec(protocol="group", fold_id=f"group__{args.group_name}", heldout_stimulus_id=args.group_name,
+                           heldout_date=None, heldout_condition=None, n_train=n_tr, n_val=0, n_test=n_te,
+                           leakage_ok=not set(fold_df[fold_df.loo_split == "train"].stimulus_id) & set(heldout_ids),
+                           notes=f"test {heldout_ids}, minus sessions {sorted(set(pairs[is_test & skip].date))}"),
+                  fold_df)]
+        print(f"Group split '{args.group_name}': test {heldout_ids} ({n_te} trials; {int((is_test & skip).sum())} "
+              f"trials of train-only sessions dropped), train {sorted(set(pairs[~is_test].stimulus_id))} ({n_tr})")
+    else:
+        folds = strip_train_only_from_protocol_b_test(build_protocol_b_folds(pairs, heldout_ids, grouping=grouping),
+                                                      held.train_only_sessions)
+        folds = [(replace(spec, protocol="stimulus", fold_id=f"stimulus__{spec.heldout_stimulus_id}"), df)
+                 for spec, df in folds]
 
     # ---------------------------------------------------------------- pixels
     roi_raw = str(args.loss_roi or cfg.get("loss_roi", "noise_ceiling_hull"))
@@ -167,7 +242,9 @@ def main() -> None:
     params = dict(readout=args.readout, created_utc=datetime.now(timezone.utc).isoformat(), model_slug=slug,
                   feature_layer=layer, schira_set=schira_set, anchor_session=anchor, window_id=window_id,
                   loss_roi=roi_raw, session_register_root=str(cfg["paths"]["session_register_root"]),
-                  heldout=str(args.heldout), heldout_ids=heldout_ids, n_folds=len(folds),
+                  heldout=str(args.heldout), heldout_ids=heldout_ids, stimulus_grouping=grouping,
+                  excluded_stimuli=excluded,
+                  excluded_sessions=excluded_sessions, n_folds=len(folds),
                   n_fit_pixels=int(fit_px.sum()), n_pixels_lut_roi=int(base.sum()),
                   fit_on="train + val trials of each fold",
                   alpha_selection=f"validation stimuli ({val_fraction:g} of training stimuli, seed {val_seed}); "
@@ -176,9 +253,15 @@ def main() -> None:
                   fitting=("alternating least squares (ridge on shared channel weights, least squares per-pixel "
                            "gains, gains rescaled to RMS 1), from g = 1" if args.readout == "gain" else
                            "alternating ridge per pixel (channel vector, spatial map in dual form), equal norms; "
-                           "approximate (run time): penalty path largest to smallest, 1 round per penalty, "
-                           "2 rounds refit; grid = every third value of the shared grid" if
-                           args.readout == "factorized" else "closed form"),
+                           f"penalty path largest to smallest, {args.fact_rounds[0]} round(s) per penalty, "
+                           f"{args.fact_rounds[1]} rounds refit; grid = "
+                           f"{'the full shared grid' if args.fact_full_grid else 'every third value of the shared grid'}; "
+                           f"targets {'divided by their s.d.' if args.fact_scale_targets else 'in raw units'}" if
+                           args.readout == "factorized" else
+                           "global readout, then flattened ridge on its residuals; second penalty per pixel by MSE on "
+                           "residuals of a first stage fitted without the validation stimuli, 'no correction' "
+                           "(alpha inf) allowed" if args.readout == "schira_residual" else "closed form"),
+                  tie_bins=int(args.tie_bins),
                   feature_scaling="per-feature centring; one s.d. per channel over training trials and positions",
                   alphas=alphas.tolist())
     (out_dir / "params.yaml").write_text(yaml.safe_dump(params, sort_keys=False))
@@ -188,6 +271,7 @@ def main() -> None:
     rows = []
     for spec, df in folds:
         t0 = time.time()
+        extra_out = {}
         fit_df = df[df.loo_split.isin(["train", "val"])].reset_index(drop=True)
         test_df = df[df.loo_split == "test"].reset_index(drop=True)
         val_rows = stimulus_val_rows(fit_df.stimulus_id, val_fraction=val_fraction, seed=val_seed)
@@ -197,6 +281,8 @@ def main() -> None:
             model, info = fit_with_alpha_selection(x, y, fit_df.stimulus_id, valid=fit_px, alphas=alphas,
                                                    standardize_features=bool(gcr.get("standardize_features", True)),
                                                    mode="val_stimuli", val_fraction=val_fraction, seed=val_seed)
+            y_tr_mean = y[:, rr, cc].mean(0)
+            yh_tr_mean = predict_global_channel_ridge(x.mean(0, keepdims=True), model)[0, rr, cc]   # linear model
             del x, y
             x_te, _ = build_schira_xy(test_df, **xy_kw)
             yh_te = predict_global_channel_ridge(x_te, model)[:, rr, cc]
@@ -205,7 +291,9 @@ def main() -> None:
         elif args.readout == "local":
             x, y = build_schira_xy(fit_df, **xy_kw)
             x, y = x[:, :, rr, cc], y[:, rr, cc]
-            model = fit_local(x, y, val_rows, alphas)
+            model = (fit_local_tied(x, y, val_rows, alphas, tie_groups(rr, cc, args.tie_bins)) if args.tie_bins > 1
+                     else fit_local(x, y, val_rows, alphas))
+            y_tr_mean, yh_tr_mean = y.mean(0), predict_local(x.mean(0, keepdims=True), model)[0]
             del x, y
             x_te, _ = build_schira_xy(test_df, **xy_kw)
             yh_te = predict_local(x_te[:, :, rr, cc], model)
@@ -215,14 +303,49 @@ def main() -> None:
             x, y = build_schira_xy(fit_df, **xy_kw)
             x, y = x[:, :, rr, cc], y[:, rr, cc]
             model = fit_gain(x, y, val_rows, alphas)
+            y_tr_mean, yh_tr_mean = y.mean(0), predict_gain(x.mean(0, keepdims=True), model)[0]
             del x, y
             x_te, _ = build_schira_xy(test_df, **xy_kw)
             yh_te = predict_gain(x_te[:, :, rr, cc], model)
             alpha_txt = f"{model.alpha:g}"
             at_edge = float(model.alpha in (alphas[0], alphas[-1]))
+        elif args.readout == "schira_residual":
+            # stage 1: the global readout, exactly as --readout global, plus the same fit without the validation rows
+            # (only the fit pixels are kept, as a 1 x P "image": same samples in the same order, far less memory)
+            x, y = schira_xy_on_pixels(fit_df, rr, cc, **xy_kw)
+            px1 = np.ones((1, len(rr)), bool)
+            std = bool(gcr.get("standardize_features", True))
+            base, _ = fit_with_alpha_selection(x, y, fit_df.stimulus_id, valid=px1, alphas=alphas,
+                                               standardize_features=std, mode="val_stimuli",
+                                               val_fraction=val_fraction, seed=val_seed)
+            base_sel = fit_global_channel_ridge(x[~val_rows], y[~val_rows], valid=px1, alphas=[base.alpha],
+                                                standardize_features=std)
+            y = y[:, 0].astype(np.float64)
+            b_all, b_sel = global_predictions(x, base), global_predictions(x, base_sel)
+            del x
+            x_te, _ = schira_xy_on_pixels(test_df, rr, cc, **xy_kw)
+            b_te = global_predictions(x_te, base)
+            del x_te
+            # stage 2: flattened ridge on the residuals
+            x = flat_features(fit_df, features_root=features_root, monkey=monkey, slug=slug, layer=layer)
+            n_ch = int(np.load(stimulus_map_path(features_root, monkey, slug, layer, str(fit_df.date.iloc[0]),
+                                                 str(fit_df.condition.iloc[0])), mmap_mode="r").shape[0])
+            model = fit_flat(x, y - b_all, val_rows, alphas, n_channels=n_ch, y_select=y - b_sel, allow_zero=True)
+            y_tr_mean = y.mean(0)
+            yh_tr_mean = b_all.mean(0) + model.intercept               # residual features are centred
+            del x, y
+            yh_te = b_te + predict_flat(flat_features(test_df, features_root=features_root, monkey=monkey, slug=slug,
+                                                      layer=layer), model)
+            extra_out = dict(yhat_base=b_te.astype(np.float32),
+                             yhat_base_train_mean=b_all.mean(0).astype(np.float32),
+                             alpha_residual=model.alpha.astype(np.float64))
+            no_corr = float(np.isinf(model.alpha).mean())
+            alpha_txt = f"base {base.alpha:g}; residual median {np.median(model.alpha):g}; none {no_corr:.2f}"
+            at_edge = float((model.alpha == alphas[0]).mean())         # the upper edge leads into "no correction"
         elif args.readout == "mean_map":
             y = registered_targets(fit_df, **t_kw)[:, rr, cc]
             yh_te = np.repeat(y.mean(0, keepdims=True), len(test_df), axis=0)
+            y_tr_mean = yh_tr_mean = y.mean(0)
             del y
             model, alpha_txt, at_edge = None, "-", 0.0
         else:                                                           # flattened / factorized: raw CNN maps
@@ -232,7 +355,12 @@ def main() -> None:
                                                  str(fit_df.condition.iloc[0])), mmap_mode="r").shape[0])
             fit_fn, pred_fn = ((fit_flat, predict_flat) if args.readout == "flattened"
                                else (fit_factorized, predict_factorized))
-            model = fit_fn(x, y, val_rows, alphas, n_channels=n_ch)
+            extra = {} if args.readout == "flattened" else dict(
+                n_iter_path=args.fact_rounds[0], n_iter_refit=args.fact_rounds[1],
+                scale_targets=args.fact_scale_targets)
+            model = fit_fn(x, y, val_rows, alphas, n_channels=n_ch, **extra)
+            # features are centred on the training trials, so the mean training prediction is the intercept
+            y_tr_mean, yh_tr_mean = y.mean(0), np.asarray(model.intercept)
             del x, y
             yh_te = pred_fn(flat_features(test_df, features_root=features_root, monkey=monkey, slug=slug,
                                           layer=layer), model)
@@ -242,8 +370,12 @@ def main() -> None:
         np.savez_compressed(out_dir / "predictions" / f"{spec.fold_id}.npz",
                             y=y_te.astype(np.float32), yhat=np.asarray(yh_te, np.float32),
                             stimulus_id=np.asarray(test_df.stimulus_id, dtype=str),
+                            stimulus_variant=np.asarray(test_df.get("stimulus_variant", test_df.stimulus_id), dtype=str),
                             trial_global_id=np.asarray(test_df.trial_global_id, dtype=np.int64),
-                            date=np.asarray(test_df.date, dtype=str), condition=np.asarray(test_df.condition, dtype=str))
+                            date=np.asarray(test_df.date, dtype=str), condition=np.asarray(test_df.condition, dtype=str),
+                            # per-pixel means over this fold's training trials: measured, and the model's prediction
+                            y_train_mean=np.asarray(y_tr_mean, np.float32),
+                            yhat_train_mean=np.asarray(yh_tr_mean, np.float32), **extra_out)
         rows.append(dict(fold_id=spec.fold_id, heldout_stimulus_id=spec.heldout_stimulus_id, n_fit=len(fit_df),
                          n_val_rows=int(val_rows.sum()), n_test=len(test_df), alpha=alpha_txt,
                          frac_alpha_at_grid_edge=round(at_edge, 3),

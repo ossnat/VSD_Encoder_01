@@ -15,6 +15,10 @@ Step 2, each other session (left: the reference with the current point circled i
     backspace                  go back one point
     after the last point the session is saved and the next one opens; close the window to stop.
 
+Adding points later (``--add``): the reference opens with its old points shown and locked (backspace removes only
+new ones); new clicks get the next numbers. Then each session already marked asks only for the new points and keeps
+its old marks.
+
 The matplotlib zoom tool works (clicks are ignored while it is active). Marks are saved to ``landmarks_file`` after
 every session; running again opens only the sessions not marked yet (``--sessions`` to redo some).
 
@@ -22,6 +26,7 @@ Example::
 
     scripts/py scripts/14c_mark_raw_landmarks.py
     scripts/py scripts/14c_mark_raw_landmarks.py --sessions 290518a
+    scripts/py scripts/14c_mark_raw_landmarks.py --add          # more points, in every session already marked
 """
 from __future__ import annotations
 
@@ -59,8 +64,9 @@ def _zooming(fig) -> bool:
     return bool(tb is not None and getattr(tb, "mode", ""))
 
 
-def mark_reference(image, mask, session, existing):
+def mark_reference(image, mask, session, existing, *, keep_existing: bool = False):
     pts = list(existing.values())
+    n_fixed = len(pts) if keep_existing else 0     # with --add, the old points cannot be removed (numbering)
     fig, ax = plt.subplots(figsize=(8, 8))
     artists = []
 
@@ -80,7 +86,7 @@ def mark_reference(image, mask, session, existing):
             redraw()
 
     def on_key(ev):
-        if ev.key == "backspace" and pts:
+        if ev.key == "backspace" and len(pts) > n_fixed:
             pts.pop()
             redraw()
         elif ev.key == "enter":
@@ -94,10 +100,11 @@ def mark_reference(image, mask, session, existing):
     return {str(i): p for i, p in enumerate(pts, 1)}
 
 
-def mark_session(ref_img, ref_pts, image, mask, session, reference):
-    """Returns the marks, or None if the window was closed before the last point."""
-    ids = list(ref_pts)
-    marks: dict[str, tuple[float, float]] = {}
+def mark_session(ref_img, ref_pts, image, mask, session, reference, *, existing=None, only_ids=None):
+    """Returns the marks, or None if the window was closed before the last point. ``only_ids``: ask only these
+    points; ``existing`` marks are kept (and shown)."""
+    ids = [i for i in ref_pts if only_ids is None or i in set(only_ids)]
+    marks: dict[str, tuple[float, float]] = dict(existing or {})
     state = {"k": 0, "done": False}
     fig, (ax_ref, ax) = plt.subplots(1, 2, figsize=(14, 7.3))
     _show(ax_ref, ref_img, mask, f"{reference} (reference)")
@@ -136,7 +143,7 @@ def mark_session(ref_img, ref_pts, image, mask, session, reference):
             advance()
 
     def on_key(ev):
-        if ev.key == "n":
+        if ev.key == "n" and state["k"] < len(ids):
             marks.pop(ids[state["k"]], None)
             advance()
         elif ev.key == "backspace" and state["k"] > 0:
@@ -157,6 +164,9 @@ def main() -> None:
     ap.add_argument("--config", type=Path, default=repo / "experiments/session_register/configs/raw_blank.yaml")
     ap.add_argument("--reference", default=None, help="session whose points define the numbering (default: target)")
     ap.add_argument("--sessions", nargs="+", default=None, help="sessions to (re)mark; default: all not marked yet")
+    ap.add_argument("--add", action="store_true",
+                    help="add points: the reference keeps its points and gets new ones; every session already marked "
+                         "(or those in --sessions) is asked only for the new points")
     args = ap.parse_args()
     cfg = yaml.safe_load(args.config.read_text())
     path = resolve_data_path(cfg["landmarks_file"], repo)
@@ -173,6 +183,32 @@ def main() -> None:
         reference = str(args.reference or cfg["target_session"])
     if reference not in img:
         raise SystemExit(f"no raw blank file for the reference session {reference}")
+    if args.add:
+        if reference not in marks:
+            raise SystemExit("--add needs an existing reference; run without it first")
+        old_ids = set(marks[reference])
+        new_ref = mark_reference(img[reference], mask, reference, marks[reference], keep_existing=True)
+        new_ids = [str(i) for i in range(len(old_ids) + 1, len(new_ref) + 1)]
+        marks[reference] = {**marks[reference], **{i: new_ref[i] for i in new_ids}}   # old ids and positions kept
+        _save(path, marks, reference, prep)
+        print(f"{reference}: {len(new_ids)} new points ({', '.join(new_ids) or 'none'}) -> {path}")
+        todo = [s for s in (args.sessions or [s for s in marks if s != reference]) if s != reference]
+        for s in todo:
+            # ask the reference points numbered after this session's last mark: the new ones, or the rest of them
+            # after a stop (rerun --add and press enter without clicking to continue)
+            last = max((int(i) for i in marks.get(s, {})), default=0)
+            ask = [i for i in marks[reference] if int(i) > last]
+            if not ask:
+                continue
+            m = mark_session(img[reference], marks[reference], img[s], mask, s, reference,
+                             existing=marks.get(s, {}), only_ids=ask)
+            if m is None:
+                print("stopped; marks so far are saved. To continue: rerun with --add and press enter at once")
+                break
+            marks[s] = m
+            _save(path, marks, reference, prep)
+            print(f"{s}: now {len(m)} of {len(marks[reference])} points -> {path}")
+        return
     todo = args.sessions or [s for s in img if s not in marks]
     if reference in todo or reference not in marks:
         marks[reference] = mark_reference(img[reference], mask, reference, marks.get(reference, {}))

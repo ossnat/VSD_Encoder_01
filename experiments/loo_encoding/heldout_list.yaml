@@ -8,13 +8,14 @@
 
 # 2026-11-23: ids after the stimulus-size fix (sizes are diameters): 100718 circle 0.3 -> 0.6, triangle 0.4 -> 0.8;
 # 240718 circle 0.95 -> 1.9. 2026-11-29: triangle 0.4 dropped (catalog error, all sessions are 0.8). Previous list: *.pre_fix_2026-11-15.yaml.
+# 2026-12-24: circle contours 0.3 -> 0.6 (27/6, 24/7, 29/5) and the 29/5 filled circles 0.3 -> 0.6 (src/stimuli/catalog.py).
 heldout_stimulus_ids:
   - black_bar_horizontal_1
   - black_bar_vertical_1
-  - black_circle_contour_0.3
   - black_circle_contour_0.6
   - black_circle_contour_1.9
   - black_filled_circle_0.3
+  - black_filled_circle_0.6
   - black_point_0.05
   - black_point_0.1
   - black_triangle_contour_0.8
@@ -24,8 +25,9 @@ heldout_stimulus_ids:
   - letter_G_white_1
   - letter_L_white_1
   - letter_N_white_1
-  - white_circle_contour_0.3
+  - white_circle_contour_0.6
   - white_filled_circle_0.3
+  - white_filled_circle_0.6
   - white_filled_circle_0.8
   - white_point_0.1
 

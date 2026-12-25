@@ -3,9 +3,12 @@
 
 Readouts (``--readout``):
   global     Schira + CNN, global channel ridge: one weight per channel shared by all pixels (C + 1 parameters)
+  global_schirafit  "C+1 + learned Schira": per fold, small changes to the Schira map are learned from the training
+             trials (src/schira_encoding/geometry_learn.py), then the global readout is fitted on the new map
   local      Schira + CNN, local ridge: own channel weights at every pixel (V·C)
   flattened  ridge over the raw CNN features, no Schira: own weight per feature at every pixel (V·H·W·C)
   schira_residual  two stages: the global readout, then the flattened ridge on its residuals (C + V·H·W·C).
+  schirafit_residual  "all-in": schira_residual with the learned Schira map of global_schirafit in its first stage.
              Also saves the first stage's test predictions (``yhat_base``, ``yhat_base_train_mean``)
   gain       Schira + CNN + per-pixel gain: the global channel weights times one gain per pixel (C + V)
   factorized raw CNN features, no Schira: per pixel a channel vector times a spatial map over the feature map
@@ -61,11 +64,17 @@ from src.schira_encoding.global_channel_model import (
     predict_global_channel_ridge,
     stimulus_val_rows,
 )
+from src.encoding.stimulus_outline import stimulus_outline
+from src.retinotopy.revised import load_revised_geometry
+from src.schira_encoding.geometry_learn import learn_geometry
+from src.stimuli.render import RenderConfig
 from src.schira_encoding.io import build_schira_xy, load_session_transform, load_target_map, resolve_output_root
 from src.schira_encoding.lut import SchiraLUT
 from src.schira_encoding.readouts import (
     fit_factorized,
+    channel_ridge_residuals_without,
     fit_flat,
+    fit_flat_shared,
     fit_gain,
     fit_local,
     fit_local_tied,
@@ -75,11 +84,14 @@ from src.schira_encoding.readouts import (
     predict_local,
     tie_groups,
 )
+from src.schira_encoding.loso_penalty import choose_global, collapse, fit_gain_shared, fit_local_shared
 from src.schira_encoding.schema import lut_path
 from src.schira_encoding.targets import warp_target_to_anchor
 from src.stimuli.identity import STIMULUS_GROUPINGS, attach_stimulus_ids, group_stimulus_id
 
-READOUTS = ("global", "local", "flattened", "gain", "factorized", "schira_residual", "mean_map")
+READOUTS = ("global", "global_schirafit", "local", "flattened", "gain", "factorized", "schira_residual",
+            "schirafit_residual", "mean_map")
+LEARNED_MAP, TWO_STAGE = ("global_schirafit", "schirafit_residual"), ("schira_residual", "schirafit_residual")
 
 
 def _yaml(p: Path) -> dict:
@@ -114,6 +126,17 @@ def schira_xy_on_pixels(df: pd.DataFrame, rr, cc, *, chunk: int = 150, **xy_kw) 
     return np.concatenate(xs), np.concatenate(ys)
 
 
+def balanced_trials(df: pd.DataFrame, cap: int, only: list[str] | None = None, seed: int = 0) -> set:
+    """Trial ids kept for training: at most ``cap`` random trials per stimulus, drawn evenly from its sessions and
+    conditions (contrasts). ``only``: cap just the stimuli whose id contains one of these words, keep the others whole. One draw for the whole run, the same for every readout and fold."""
+    d = df.sort_values("trial_global_id").reset_index(drop=True)
+    u = pd.Series(np.random.default_rng(seed).random(len(d)))
+    g = [d.stimulus_id.astype(str), d.date.astype(str), d.condition.astype(str)]
+    d["place"] = (u.groupby(g).rank() - u) / u.groupby(g).transform("size")      # 0-1 within its session and condition
+    capped = d.stimulus_id.astype(str).map(lambda s: not only or any(w in s for w in only)).to_numpy(bool)
+    return set(d[capped].sort_values("place").groupby("stimulus_id").head(cap).trial_global_id) | set(d[~capped].trial_global_id)
+
+
 def global_predictions(x: np.ndarray, model, *, chunk: int = 100) -> np.ndarray:
     """Global readout fitted on (n, C, 1, P) features, a few trials at a time (memory) -> (n, P)."""
     return np.concatenate([predict_global_channel_ridge(x[lo:lo + chunk], model)[:, 0]
@@ -136,11 +159,21 @@ def main() -> None:
                     help="sessions (pairs.date) dropped entirely; default: exclude_sessions of --config")
     ap.add_argument("--exclude-stimuli", nargs="*", default=None,
                     help="stimulus ids or patterns (e.g. 'letter_*') dropped from the data entirely: never trained on")
+    ap.add_argument("--max-train-trials", type=int, default=None,
+                    help="at most this many random trials per stimulus in training (the test keeps all its trials)")
+    ap.add_argument("--cap-only", nargs="+", default=None, metavar="WORD",
+                    help="with --max-train-trials: cap only stimuli whose id contains one of these words, e.g. circle point")
+    ap.add_argument("--whole-mask", action="store_true",
+                    help="flattened / mean_map only: fit on the whole loss_roi, also where the Schira map has no V1 position")
     ap.add_argument("--stimulus-grouping", choices=STIMULUS_GROUPINGS, default=None,
                     help="default: stimulus_grouping of --config. contrast: all grey levels and both polarities of a shape are one stimulus, in the folds, the penalty's validation split and the scores")
     ap.add_argument("--test-group", nargs="*", default=None,
                     help="instead of leave-one-stimulus-out: ONE fold testing on these stimulus ids / patterns (e.g. 'letter_*') and training on every other stimulus left after --exclude-stimuli; the held-out YAML's train_only_sessions are still kept out of the test")
+    ap.add_argument("--test-group-sessions", nargs="*", default=None,
+                    help="with --test-group: test only on these sessions; the group's other sessions stay in training")
     ap.add_argument("--group-name", default="group", help="fold name for --test-group")
+    ap.add_argument("--penalty", choices=("split", "shared-loso"), default="split",
+                    help="shared-loso: the same rule for every readout (src/schira_encoding/loso_penalty.py): one penalty for all pixels, chosen by leaving out each training stimulus in turn, MSE on the V1 fit pixels. split: the older rules, chosen on one random 20%% of the training stimuli (one penalty by map r for C+1 and gain, one per pixel by MSE for the others)")
     ap.add_argument("--tie-bins", type=int, default=1,
                     help="local: share channel weights within k×k pixel blocks (each pixel keeps its own features and prediction); 1 = off")
     ap.add_argument("--fact-full-grid", action="store_true", help="factorized: all 13 penalties (default every third)")
@@ -204,6 +237,8 @@ def main() -> None:
         heldout_ids = to_groups(expand_stimulus_id_patterns(list(args.test_group), available_ids=available))
         pairs = attach_stimulus_ids(pairs, grouping)
         is_test = pairs.stimulus_id.astype(str).isin(heldout_ids)
+        if args.test_group_sessions:
+            is_test &= pairs.date.astype(str).isin(args.test_group_sessions)
         skip = pairs.date.astype(str).isin([str(d) for d in held.train_only_sessions])
         fold_df = pd.concat([pairs[~is_test].assign(loo_split="train"),
                              pairs[is_test & ~skip].assign(loo_split="test")], ignore_index=True)
@@ -229,7 +264,14 @@ def main() -> None:
     t_kw = dict(repo=repo, register_root=register_root, anchor=anchor, monkey=monkey, spatial=spatial, cache=tcache)
     used = pd.concat([df for _, df in folds]).drop_duplicates("trial_global_id")
     finite_all = np.isfinite(registered_targets(used, **t_kw)).all(axis=0)
-    base = lut.valid & (np.asarray(roi, bool) if roi is not None else True)
+    if args.penalty == "shared-loso" and args.readout == "factorized":
+        raise SystemExit("--penalty shared-loso is not written for factorized")
+    if args.whole_mask and args.readout not in ("flattened", "mean_map"):
+        raise SystemExit("--whole-mask needs a readout without the Schira map (flattened, mean_map)")
+    base = (np.ones(spatial, bool) if args.whole_mask else lut.valid) & (np.asarray(roi, bool) if roi is not None else True)
+    kept = balanced_trials(used, args.max_train_trials, args.cap_only) if args.max_train_trials else None
+    if kept is not None:
+        print(f"Training trials: at most {args.max_train_trials} per stimulus{" with " + "/".join(args.cap_only) if args.cap_only else ""}, {len(kept)} of {len(used)} trials")
     fit_px = base & finite_all
     rr, cc = np.nonzero(fit_px)
     print(f"Pixels: LUT ∩ ROI {int(base.sum())}, finite in all {len(used)} trials -> {int(fit_px.sum())}")
@@ -246,9 +288,10 @@ def main() -> None:
                   excluded_stimuli=excluded,
                   excluded_sessions=excluded_sessions, n_folds=len(folds),
                   n_fit_pixels=int(fit_px.sum()), n_pixels_lut_roi=int(base.sum()),
-                  fit_on="train + val trials of each fold",
+                  fit_on="train + val trials of each fold", max_train_trials=args.max_train_trials, cap_only=args.cap_only,
+                  whole_mask=bool(args.whole_mask),
                   alpha_selection=f"validation stimuli ({val_fraction:g} of training stimuli, seed {val_seed}); "
-                                  + ("one alpha, mean trial spatial r" if args.readout in ("global", "gain")
+                                  + ("one alpha, mean trial spatial r" if args.readout in ("global", "global_schirafit", "gain")
                                      else "per pixel, MSE") + "; refit on all training trials",
                   fitting=("alternating least squares (ridge on shared channel weights, least squares per-pixel "
                            "gains, gains rescaled to RMS 1), from g = 1" if args.readout == "gain" else
@@ -260,68 +303,101 @@ def main() -> None:
                            args.readout == "factorized" else
                            "global readout, then flattened ridge on its residuals; second penalty per pixel by MSE on "
                            "residuals of a first stage fitted without the validation stimuli, 'no correction' "
-                           "(alpha inf) allowed" if args.readout == "schira_residual" else "closed form"),
+                           "(alpha inf) allowed" if args.readout in TWO_STAGE else "closed form"),
                   tie_bins=int(args.tie_bins),
+                  penalty_rule=("shared-loso: one penalty for all pixels, leave-one-training-stimulus-out MSE on the V1 fit pixels, same "
+                                "for every readout (replaces alpha_selection and the penalty part of fitting)" if args.penalty == "shared-loso" else "split"),
                   feature_scaling="per-feature centring; one s.d. per channel over training trials and positions",
                   alphas=alphas.tolist())
     (out_dir / "params.yaml").write_text(yaml.safe_dump(params, sort_keys=False))
 
     xy_kw = dict(repo=repo, out_root=out_root, monkey=monkey, model_slug=slug, feature_layer=layer,
                  schira_set=schira_set, anchor_session=anchor, spatial_size=spatial, register_root=register_root)
-    rows = []
+    if args.readout in LEARNED_MAP:
+        sc = _yaml(repo / cfg.get("stimuli_config", "configs/stimuli/default.yaml")); rd = RenderConfig()
+        render_cfg = RenderConfig(canvas_size=canvas, pixels_per_deg=float(sc.get("pixels_per_deg", rd.pixels_per_deg)),
+                                  quadrant_extent_deg=float(sc.get("quadrant_extent_deg", rd.quadrant_extent_deg)))
+        geometry = load_revised_geometry(repo / cfg["schira_config"], schira_set)
+    loso = args.penalty == "shared-loso"
+    keys_of = lambda d: (d.date.astype(str) + "|" + d.condition.astype(str)).to_numpy(str)
+
+    def channel_fit(x, y, d):
+        """C+1 with its penalty, by the chosen rule. x (n, C, 1, P), y (n, 1, P)."""
+        kw = dict(valid=np.ones((1, len(rr)), bool), standardize_features=bool(gcr.get("standardize_features", True)))
+        if loso:
+            a, _ = choose_global(collapse(x[:, :, 0], y[:, 0], d.stimulus_id.to_numpy(str), keys_of(d)), alphas)
+            return fit_global_channel_ridge(x, y, alphas=[a], **kw), None
+        return fit_with_alpha_selection(x, y, d.stimulus_id, alphas=alphas, mode="val_stimuli", val_fraction=val_fraction,
+                                        seed=val_seed, **kw)
+
+    rows, geo_rows = [], []
     for spec, df in folds:
         t0 = time.time()
         extra_out = {}
         fit_df = df[df.loo_split.isin(["train", "val"])].reset_index(drop=True)
+        if kept is not None:
+            fit_df = fit_df[fit_df.trial_global_id.isin(kept)].reset_index(drop=True)
         test_df = df[df.loo_split == "test"].reset_index(drop=True)
         val_rows = stimulus_val_rows(fit_df.stimulus_id, val_fraction=val_fraction, seed=val_seed)
         y_te = registered_targets(test_df, **t_kw)[:, rr, cc]
-        if args.readout == "global":
-            x, y = build_schira_xy(fit_df, **xy_kw)
-            model, info = fit_with_alpha_selection(x, y, fit_df.stimulus_id, valid=fit_px, alphas=alphas,
-                                                   standardize_features=bool(gcr.get("standardize_features", True)),
-                                                   mode="val_stimuli", val_fraction=val_fraction, seed=val_seed)
-            y_tr_mean = y[:, rr, cc].mean(0)
-            yh_tr_mean = predict_global_channel_ridge(x.mean(0, keepdims=True), model)[0, rr, cc]   # linear model
+        if args.readout in LEARNED_MAP:
+            y_fit = registered_targets(fit_df, **t_kw)[:, rr, cc]
+            is_letter = fit_df.stimulus_id.astype(str).str.startswith("letter").to_numpy()
+            key = np.where(is_letter, fit_df.stimulus_id.astype(str) + "@" + fit_df.date.astype(str), fit_df.stimulus_id.astype(str))
+            examples = [(stimulus_outline(resolve_data_path(fit_df.image_path.iloc[int(np.flatnonzero(key == k)[0])], repo)),
+                         y_fit[key == k].mean(0), k.startswith("letter")) for k in np.unique(key) if not k.startswith("point")]
+            learned = learn_geometry(geometry, lut, fit_px, examples, render_cfg)
+            xy_kw |= dict(lut=learned.lut, features_root=features_root)
+            geo_rows.append(dict(fold_id=spec.fold_id, **learned.values, outline_r_before=learned.r_before,
+                                 outline_r_after=learned.r_after, n_examples=learned.n_examples))
+            pd.DataFrame(geo_rows).to_csv(out_dir / "learned_schira.csv", index=False)
+            print(f"  learned Schira: {({k: round(v, 3) for k, v in geo_rows[-1].items() if k != 'fold_id'})}", flush=True)
+        if args.readout in ("global", "global_schirafit"):
+            x, y = schira_xy_on_pixels(fit_df, rr, cc, **xy_kw)          # a 1 x P "image", as schira_residual
+            model, _ = channel_fit(x, y, fit_df)
+            y_tr_mean = y[:, 0].mean(0)
+            yh_tr_mean = global_predictions(x.mean(0, keepdims=True), model)[0]                     # linear model
             del x, y
-            x_te, _ = build_schira_xy(test_df, **xy_kw)
-            yh_te = predict_global_channel_ridge(x_te, model)[:, rr, cc]
+            x_te, _ = schira_xy_on_pixels(test_df, rr, cc, **xy_kw)
+            yh_te = global_predictions(x_te, model)
             alpha_txt = f"{model.alpha:g}"
             at_edge = float(model.alpha in (alphas[0], alphas[-1]))
         elif args.readout == "local":
-            x, y = build_schira_xy(fit_df, **xy_kw)
-            x, y = x[:, :, rr, cc], y[:, rr, cc]
-            model = (fit_local_tied(x, y, val_rows, alphas, tie_groups(rr, cc, args.tie_bins)) if args.tie_bins > 1
+            x, y = schira_xy_on_pixels(fit_df, rr, cc, **xy_kw)          # fit pixels only: a third of the memory
+            x, y = x[:, :, 0], y[:, 0]
+            model = (fit_local_shared(collapse(x, y, fit_df.stimulus_id.to_numpy(str), keys_of(fit_df)), alphas) if loso else
+                     fit_local_tied(x, y, val_rows, alphas, tie_groups(rr, cc, args.tie_bins)) if args.tie_bins > 1
                      else fit_local(x, y, val_rows, alphas))
             y_tr_mean, yh_tr_mean = y.mean(0), predict_local(x.mean(0, keepdims=True), model)[0]
             del x, y
-            x_te, _ = build_schira_xy(test_df, **xy_kw)
-            yh_te = predict_local(x_te[:, :, rr, cc], model)
+            x_te, _ = schira_xy_on_pixels(test_df, rr, cc, **xy_kw)
+            yh_te = predict_local(x_te[:, :, 0], model)
             alpha_txt = f"median {np.median(model.alpha):g}"
             at_edge = float(np.isin(model.alpha, alphas[[0, -1]]).mean())
         elif args.readout == "gain":
-            x, y = build_schira_xy(fit_df, **xy_kw)
-            x, y = x[:, :, rr, cc], y[:, rr, cc]
-            model = fit_gain(x, y, val_rows, alphas)
+            x, y = schira_xy_on_pixels(fit_df, rr, cc, **xy_kw)          # fit pixels only: a third of the memory
+            x, y = x[:, :, 0], y[:, 0]
+            model = (fit_gain_shared(collapse(x, y, fit_df.stimulus_id.to_numpy(str), keys_of(fit_df)), alphas) if loso
+                     else fit_gain(x, y, val_rows, alphas))
             y_tr_mean, yh_tr_mean = y.mean(0), predict_gain(x.mean(0, keepdims=True), model)[0]
             del x, y
-            x_te, _ = build_schira_xy(test_df, **xy_kw)
-            yh_te = predict_gain(x_te[:, :, rr, cc], model)
+            x_te, _ = schira_xy_on_pixels(test_df, rr, cc, **xy_kw)
+            yh_te = predict_gain(x_te[:, :, 0], model)
             alpha_txt = f"{model.alpha:g}"
             at_edge = float(model.alpha in (alphas[0], alphas[-1]))
-        elif args.readout == "schira_residual":
+        elif args.readout in TWO_STAGE:
             # stage 1: the global readout, exactly as --readout global, plus the same fit without the validation rows
             # (only the fit pixels are kept, as a 1 x P "image": same samples in the same order, far less memory)
             x, y = schira_xy_on_pixels(fit_df, rr, cc, **xy_kw)
             px1 = np.ones((1, len(rr)), bool)
             std = bool(gcr.get("standardize_features", True))
-            base, _ = fit_with_alpha_selection(x, y, fit_df.stimulus_id, valid=px1, alphas=alphas,
-                                               standardize_features=std, mode="val_stimuli",
-                                               val_fraction=val_fraction, seed=val_seed)
+            base, _ = channel_fit(x, y, fit_df)
             base_sel = fit_global_channel_ridge(x[~val_rows], y[~val_rows], valid=px1, alphas=[base.alpha],
                                                 standardize_features=std)
             y = y[:, 0].astype(np.float64)
             b_all, b_sel = global_predictions(x, base), global_predictions(x, base_sel)
+            stim = fit_df.stimulus_id.to_numpy(str)
+            without = channel_ridge_residuals_without(x, y, stim, base) if loso else None
             del x
             x_te, _ = schira_xy_on_pixels(test_df, rr, cc, **xy_kw)
             b_te = global_predictions(x_te, base)
@@ -330,7 +406,9 @@ def main() -> None:
             x = flat_features(fit_df, features_root=features_root, monkey=monkey, slug=slug, layer=layer)
             n_ch = int(np.load(stimulus_map_path(features_root, monkey, slug, layer, str(fit_df.date.iloc[0]),
                                                  str(fit_df.condition.iloc[0])), mmap_mode="r").shape[0])
-            model = fit_flat(x, y - b_all, val_rows, alphas, n_channels=n_ch, y_select=y - b_sel, allow_zero=True)
+            model = (fit_flat(x, y - b_all, val_rows, alphas, n_channels=n_ch, y_select=y - b_sel, allow_zero=True)
+                     if without is None else fit_flat_shared(x, y - b_all, stim, alphas, n_channels=n_ch, y_without=without))
+            del without
             y_tr_mean = y.mean(0)
             yh_tr_mean = b_all.mean(0) + model.intercept               # residual features are centred
             del x, y
@@ -358,7 +436,10 @@ def main() -> None:
             extra = {} if args.readout == "flattened" else dict(
                 n_iter_path=args.fact_rounds[0], n_iter_refit=args.fact_rounds[1],
                 scale_targets=args.fact_scale_targets)
-            model = fit_fn(x, y, val_rows, alphas, n_channels=n_ch, **extra)
+            model = (fit_flat_shared(x, y, fit_df.stimulus_id.to_numpy(str), alphas, n_channels=n_ch,
+                                     score_pixels=lut.valid[rr, cc])
+                     if args.readout == "flattened" and loso
+                     else fit_fn(x, y, val_rows, alphas, n_channels=n_ch, **extra))
             # features are centred on the training trials, so the mean training prediction is the intercept
             y_tr_mean, yh_tr_mean = y.mean(0), np.asarray(model.intercept)
             del x, y
@@ -366,6 +447,16 @@ def main() -> None:
                                           layer=layer), model)
             alpha_txt = f"median {np.median(model.alpha):g}"
             at_edge = float(np.isin(model.alpha, alphas[[0, -1]]).mean())
+        shared = model if args.readout in ("global", "global_schirafit", "gain") else base if args.readout in TWO_STAGE else None
+        if shared is not None:                      # shared channel weights, for the model figures
+            is_gain = args.readout == "gain"
+            (out_dir / "weights").mkdir(exist_ok=True)
+            np.savez_compressed(out_dir / "weights" / f"{spec.fold_id}.npz", alpha=shared.alpha,
+                                w=shared.w if is_gain else shared.weights,
+                                intercept=shared.intercept,
+                                feature_mean=shared.mu if is_gain else shared.feature_mean,
+                                feature_scale=shared.sd if is_gain else shared.feature_scale,
+                                **(dict(gain=shared.gain) if is_gain else {}))
         del model
         np.savez_compressed(out_dir / "predictions" / f"{spec.fold_id}.npz",
                             y=y_te.astype(np.float32), yhat=np.asarray(yh_te, np.float32),

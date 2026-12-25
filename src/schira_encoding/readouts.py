@@ -219,6 +219,67 @@ def fit_flat(x: np.ndarray, y: np.ndarray, val_rows: np.ndarray, alphas, *, n_ch
     return FlatReadout(x, dual, ym, mu, sd, alphas[pick])
 
 
+def channel_ridge_residuals_without(x: np.ndarray, y: np.ndarray, groups: np.ndarray, model) -> dict:
+    """Per training stimulus: the residuals of the global channel ridge refitted WITHOUT that stimulus, on all trials.
+
+    x (n, C, 1, P), y (n, P); ``model``: the fitted global ridge, whose penalty and feature scaling are kept.
+    Uses per-stimulus sums, so the refits cost almost nothing. -> {stimulus: (n, P) float32}"""
+    n, c, _, p = x.shape
+    mu = np.zeros(c) if model.feature_mean is None else np.asarray(model.feature_mean, np.float64)
+    sd = np.ones(c) if model.feature_scale is None else np.asarray(model.feature_scale, np.float64)
+    design = lambda rows: ((x[rows, :, 0].transpose(0, 2, 1) - mu) / sd).reshape(-1, c)
+    chunks = [(g, rows) for g in np.unique(groups)
+              for rows in np.array_split(np.flatnonzero(groups == g), max(1, int(np.ceil((groups == g).sum() / 50))))]
+    names = list(np.unique(groups))
+    sums = {g: [0.0, 0.0, 0.0, 0.0, 0.0] for g in names}
+    for g, rows in chunks:
+        d, v = design(rows), y[rows].ravel().astype(np.float64)
+        for i, add in enumerate((len(v), d.sum(0), d.T @ d, v.sum(), d.T @ v)):
+            sums[g][i] = sums[g][i] + add
+    w, b = [], []
+    for g in names:
+        m, sx, xx, sy, xy = (sum(sums[q][i] for q in names if q != g) for i in range(5))
+        w.append(np.linalg.solve(xx - np.outer(sx, sx) / m + float(model.alpha) * np.eye(c), xy - sx * sy / m))
+        b.append((sy - sx @ w[-1]) / m)
+    out = {g: np.empty((n, p), np.float32) for g in names}
+    for _, rows in chunks:
+        pred = design(rows) @ np.stack(w, 1) + np.asarray(b)
+        for i, g in enumerate(names):
+            out[g][rows] = y[rows] - pred[:, i].reshape(len(rows), p)
+    return out
+
+
+def fit_flat_shared(x: np.ndarray, y: np.ndarray, groups: np.ndarray, alphas, *, n_channels: int,
+                    y_without: dict | None = None, score_pixels: np.ndarray | None = None) -> FlatReadout:
+    """``fit_flat`` with ONE penalty for all pixels, chosen by leaving out each training stimulus in turn.
+
+    Error of a penalty: MSE over the left-out stimulus' trials and all pixels, averaged over stimuli (equal weight);
+    "no weights" (alpha = inf) is one of the choices. ``y_without``: for a second stage, the targets to use when a
+    stimulus is left out (``channel_ridge_residuals_without``). ``score_pixels`` (P,) bool: pixels counted in the error
+    (default all). ``x`` is scaled in place."""
+    px = np.ones(y.shape[1], bool) if score_pixels is None else np.asarray(score_pixels, bool)
+    alphas = np.append(np.asarray(alphas, np.float64), np.inf)
+    mu, sd = _standardize_flat(x, n_channels)
+    k, y = _gram(x, x), y.astype(np.float64)
+    names = np.unique(groups)
+    err = np.zeros(len(alphas))
+    for g in names:
+        ys = y if y_without is None else y_without[g].astype(np.float64)
+        v, f = groups == g, groups != g
+        ym = ys[f].mean(0)
+        kf, kv = k[np.ix_(f, f)], k[np.ix_(v, f)]                     # features re-centred without the left-out stimulus
+        col = kf.mean(0)
+        kv = kv - col - kv.mean(1, keepdims=True) + col.mean()
+        kf = kf - col - col[:, None] + col.mean()
+        s, u = np.linalg.eigh(kf)
+        proj, uty = kv @ u, u.T @ (ys[f] - ym)
+        for i, a in enumerate(alphas):
+            err[i] += ((proj @ (uty / (np.clip(s, 0, None) + a)[:, None]) + ym - ys[v])[:, px] ** 2).mean() / len(names)
+    best = alphas[int(np.argmin(err))]
+    ym = y.mean(0)
+    return FlatReadout(x, _dual_all_alphas(k, y - ym, np.array([best]))[0], ym, mu, sd, np.full(y.shape[1], best))
+
+
 def predict_flat(x: np.ndarray, m: FlatReadout) -> np.ndarray:
     xs = ((x - m.mu) / m.sd).astype(np.float32)
     return _gram(xs, m.x_train) @ m.dual + m.intercept[None]

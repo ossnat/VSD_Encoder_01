@@ -1,0 +1,76 @@
+# Schira-geometry encoding (local ridge on warped CNN features).
+#
+# Anchor-centric: one LUT on the anchor camera; other sessions' VSD maps are
+# registered onto that grid before fitting. Flatten ridge remains the baseline.
+#
+# Targets use raw mean maps (normalization: none), not baseline z-score.
+# Session→anchor registration stays on its own vessel window (also raw).
+
+monkey: gandalf
+schira_config: configs/schira/revised.yaml
+# Since 20/12: anchor 201118a for both Schira and registration. The 20/11 Schira values (a, α, r) and the 20/11 day
+# anchors were fitted on the 201118a camera, and every session is now registered onto that camera (script 14b,
+# RAW_201118a). Previous default: schira_set revised_100718, anchor 100718a, RAW_100718a (outputs kept, in their own
+# ``__anchor-100718a`` folders).
+schira_set: "revised_201118"
+anchor_session: "201118a"
+
+spatial_size: [100, 100]
+input_size: 224
+
+# Preferred evoked window for train / eval / LOO (raw [35, 46)).
+window_config: configs/windows/evoked_35_46_movefix.yaml   # movement pattern removed per trial (script 01e)
+
+# Stimulus geometry (must match configs/stimuli/default.yaml).
+stimuli_config: configs/stimuli/default.yaml
+max_ecc_deg: null
+
+paths:
+  # Models, LUT, warped features, plots — keep under experiments (not Data/).
+  schira_encoding_root: experiments/schira_and_reg_revised
+  dl_features_stimuli_root: Data/VSD_Encoder_01/DL_features_stimuli
+  encoding_pairs_root: Data/VSD_Encoder_01/encoding_pairs
+  # Per-anchor registrations stay in Data.
+  # Current (20/12): rigid fit of the raw blank vessel images over a 35 px disk (script 14b) onto 201118a, fitted on
+  # each session's first blank trial. 270618b (no raw blank file) is chained: script 14 onto 100718a, then the raw
+  # fit 100718a -> 201118a; see registration_sources.csv in that folder.
+  # Previous: RAW_100718a (raw blanks onto 100718a, 6/12); AS_100718a (script 14, vessel landmarks on the H5 frames).
+  session_register_root: Data/VSD_Encoder_01/session_register/RAW_201118a
+
+# Sessions left out of everything (fit mask, readouts). None since 24/12: 270618b still has no raw blank file, but is now
+# aligned from the noise of its own pre-stimulus frames (script 14d; expected error 1-3 px). Its earlier route
+# (script 14 to 100718a, then 100718a -> 201118a) was off by about 13 px. Rerun 14b when its raw blank arrives.
+exclude_sessions: []
+
+# What counts as one stimulus in script 35 (folds, the penalty's validation split, scores). Override: --stimulus-grouping.
+#   contrast: every grey level and both polarities (black / white) of one shape and size, i.e. all variants at the same
+#             location, are one stimulus: held out together, never split between training and test. 12 shapes -> 9.
+#   none:     black and white are separate stimuli (all script-35 runs before 23/12/2026).
+stimulus_grouping: contrast
+
+# Local ridge defaults (per-pixel weights on C channels only).
+ridge:
+  alphas: [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0]
+  alpha_per_pixel: true
+  standardize_features: true
+
+# Global channel ridge: shared w∈R^C + scalar b (scripts/20_*).
+# standardize_features = per-channel mean/std over train (trial × masked pixel).
+global_channel_ridge:
+  alphas: [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0]
+  standardize_features: true
+  # val_stimuli: hold out alpha_val_fraction of the training stimuli (all their trials), pick the alpha with the best
+  #              mean trial spatial r on them, refit on all training trials. gcv: old leave-one-(trial,pixel)-out.
+  alpha_selection: val_stimuli
+  alpha_val_fraction: 0.2
+  alpha_val_seed: 17
+
+# Fit + masked metrics: same named ROI as flatten LOO (not the old circle r=50).
+# Intersected with LUT.valid at train time.
+# Alias: none | disk | box_union | noise_ceiling_hull | path/to/mask.npy
+# Current (20/12): cleaned convex hull (components >= 50 px, 2 largest) of the pixels with across-condition split-half
+# r >= 0.80, built on trial maps registered onto 201118a (RAW_201118a, 270618b excluded), all 19 current stimuli;
+# 3956 px. Previous: the same recipe on RAW_100718a (…__reg-raw-rigid__mask.npy, 4234 px, 6/12); before that
+# noise_ceiling_hull (plain hull, r >= 0.90, unregistered, August build).
+# Since 24/12: the same recipe with 270618b included, 4474 px. The 3956 px mask above is kept.
+loss_roi: experiments/noise_ceiling_roi/rois/global_noise_ceiling_hull__cleaned_thr0.80__movefix-2026-12-25__mask.npy

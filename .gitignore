@@ -120,3 +120,9 @@ shira_revised/
 experiments/schira_and_reg_revised/
 # matplotlib font caches
 **/.mpl-cache/
+
+# Reports and the conference poster stay local (the repository is public); only the poster scripts are tracked
+Reports/*
+!Reports/ISFN_Poster/
+Reports/ISFN_Poster/*
+!Reports/ISFN_Poster/scripts/

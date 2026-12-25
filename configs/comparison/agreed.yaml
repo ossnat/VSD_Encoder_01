@@ -1,0 +1,68 @@
+# The agreed settings of the model comparison: the single source of truth.
+#   scripts/48_run_agreed_comparison.py builds every run from this file;
+#   the scoring and figure scripts refuse runs that don't match it (src/evaluation/agreed_settings.py).
+# When a decision changes: edit it here, add a line to `decisions`, and set `valid_from_utc` to that moment.
+# Every run started before `valid_from_utc` then counts as old and has to be rerun.
+
+run_prefix: final7                         # use a new prefix after every change
+valid_from_utc: "2026-12-25T17:30:00+00:00"
+
+run:                                       # how script 35 is called
+  config: configs/schira_encoding/movefix.yaml
+  model_config: configs/models/vgg16.yaml
+  feature_layer: block2
+  heldout: experiments/loo_encoding/heldout_final_all.yaml
+  penalty: shared-loso
+  max_train_trials: 100
+  cap_only: [circle, point]
+
+models:                                    # name -> readout of script 35
+  average map: mean_map
+  full linear map: flattened
+  pixel-wise: local
+  C+1: global
+  C+1 + learned Schira: global_schirafit
+  combined: schira_residual
+  all-in: schirafit_residual
+  gain: gain
+whole_mask_readouts: [mean_map, flattened] # also fitted past the vertical meridian, for display only; never scored there
+heavy_readouts: [global, global_schirafit, schira_residual, schirafit_residual]   # ~13 GB each: one at a time
+
+tests:                                     # tag -> extra arguments of script 35
+  new-shape: []
+  new-location-201118a: [--test-group, "letter_*", --test-group-sessions, 201118a, --group-name, letters-201118a]
+  new-location-201118c: [--test-group, "letter_*", --test-group-sessions, 201118c, --group-name, letters-201118c]
+  new-location-201118d: [--test-group, "letter_*", --test-group-sessions, 201118d, --group-name, letters-201118d]
+  shapes-to-letters: [--exclude-stimuli, black_circle_contour_1.9, --test-group, "letter_*", --group-name, letters]
+
+must_match:                                # what each run's params.yaml has to say
+  model_slug: vgg16_imagenet
+  feature_layer: block2
+  schira_set: revised_201118
+  anchor_session: 201118a
+  window_id: win_0035_0046_movefix
+  loss_roi: experiments/noise_ceiling_roi/rois/global_noise_ceiling_hull__cleaned_thr0.80__movefix-2026-12-25__mask.npy
+  session_register_root: Data/VSD_Encoder_01/session_register/RAW_201118a
+  heldout: experiments/loo_encoding/heldout_final_all.yaml
+  stimulus_grouping: contrast
+  excluded_sessions: []
+  max_train_trials: 100
+  cap_only: [circle, point]
+  tie_bins: 1
+penalty_rule_starts_with: shared-loso
+n_v1_pixels: 3542
+folds: {new-shape: 15, new-location-201118a: 1, new-location-201118c: 1, new-location-201118d: 1, shapes-to-letters: 1}
+
+decisions:
+  - {date: 2026-12-20, what: "Camera and Schira anchor 201118a", why: "the Schira values and anchor points were fitted on that day"}
+  - {date: 2026-12-24, what: "Circle sizes corrected: cond4 contour and the 29/5 circles are 0.6 deg in diameter, the 29/5 points 0.1", why: "the notes mixed radius and diameter"}
+  - {date: 2026-12-24, what: "270618b included", why: "aligned from its own pre-stimulus noise"}
+  - {date: 2026-12-23, what: "All contrasts of a shape are held out together", why: "no leak between black and white versions"}
+  - {date: 2026-12-25, what: "Movement correction of every trial; fit mask rebuilt on it", why: "18% less noise, no stimulus information used"}
+  - {date: 2026-12-25, what: "Letters of 201118a, c and d are used for training and testing; a tested letter is out of training in all three", why: "more letters, no leak"}
+  - {date: 2026-12-25, what: "Three tests: new shape, new location, shapes to letters; letters to shapes dropped", why: "too few letters to train on"}
+  - {date: 2026-12-25, what: "Letters are treated as black", why: "assumed; not confirmed"}
+  - {date: 2026-12-25, what: "Score V1 pixels only (below the vertical meridian)", why: "the top is probably V2"}
+  - {date: 2026-12-25, what: "At most 100 training trials per circular stimulus; bars, triangle and letters keep all", why: "61% of the trials are circular"}
+  - {date: 2026-12-25, what: "Same average training map added to every model in scoring", why: "differences then come from the image alone"}
+  - {date: 2026-12-25, what: "One penalty rule for every model: one penalty, chosen by leaving out each training stimulus, squared error on V1 pixels", why: "fair comparison; the old per-pixel choice was unstable"}

@@ -249,6 +249,17 @@ def parse_stimulus_rows(
         if shape_type == "triangle_contour" and size_deg is not None and abs(size_deg - 0.4) < 1e-9:
             size_deg = 0.8
             size_note = "catalog says '0.4 diameter' (error): same triangle as 10/7/2018 '0.4 radius' -> diameter 0.8"
+        # Circle sizes corrected on 24/12/2026 (user decision). The black circle contour of cond4 is one stimulus, 0.3
+        # RADIUS (diameter 0.6) as labelled on 10/7/2018; 27/6/2018 (same .tim / .sav files) and 24/7/2018 label it
+        # '0.3 diameter'. The 29/5/2018 circles (filled and contour, 'd/r?') are read as radius 0.3 too: their V1
+        # responses fit a 0.6 disc better than a 0.3 one (tools/stimulus_audit/size_from_response.py). The 29/5
+        # points stay at diameter 0.1.
+        if size_deg is not None and abs(size_deg - 0.3) < 1e-9 and (
+            (shape_type == "circle_contour" and current_date in ("27/6/2018", "24/7/2018"))
+            or (shape_type in ("circle_contour", "filled_circle") and current_date == "29/5/2018")
+        ):
+            size_deg = 0.6
+            size_note = f"catalog says '{desc}': read as radius 0.3 -> diameter 0.6 (corrected 24/12/2026)"
         # Known catalog typo: 24/7/2018 lists 'Cond 6 Blank' AND 'cond6: black bar horizontal'. The recordings
         # have condAN7 (horizontal bar) and no condAN6 (blank trials are in a separate file), as in every other
         # shapes session, so the horizontal bar is condition 7.

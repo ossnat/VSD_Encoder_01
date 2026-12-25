@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.stimuli.catalog import StimulusSpec, parse_stimulus_rows, size_as_diameter
+from src.stimuli.catalog import POSITION_COL, STIMULUS_COL, StimulusSpec, parse_stimulus_rows, size_as_diameter
 from src.stimuli.contrast_letters_catalog import parse_contrast_letters_rows
 from src.stimuli.identity import stimulus_uid_from_row
 from src.stimuli.render import RenderConfig, render_stimulus
@@ -96,3 +96,18 @@ def test_stimulus_uid():
     # same picture, different session/condition -> same uid
     a = _spec(h5_session="100718a", condition="condAN1").__dict__; b = _spec(h5_session="270618b", condition="condAN1").__dict__
     assert stimulus_uid_from_row(a) == stimulus_uid_from_row(b)
+
+
+@pytest.mark.parametrize("date, text, size", [
+    ("29/5/2018", "cond2: white filled circle 0.3 diameter/radius?", 0.6),
+    ("29/5/2018", "cond7: black circle contour 0.3 d/r?", 0.6),
+    ("29/5/2018", "cond4: black point 0.1 d/r?", 0.1),
+    ("27/6/2018", "cond4: black circle contour 0.3 diameter", 0.6),
+    ("24/7/2018", "cond4: black circle contour 0.3 diameter", 0.6),
+    ("24/7/2018", "cond2: black circle contour 0.95 radius", 1.9),
+    ("10/7/2018", "cond4: black circle contour 0.3 radius", 0.6),
+])
+def test_circle_size_corrections(date, text, size):
+    df = pd.DataFrame([["Gandalf", date, "a", "f", text, "(0.6,-0.75)"]],
+                      columns=["Monkey", "Date", "Session", "cortex file", STIMULUS_COL, POSITION_COL])
+    assert parse_stimulus_rows(df, monkey="gandalf")[0].size_deg == pytest.approx(size)

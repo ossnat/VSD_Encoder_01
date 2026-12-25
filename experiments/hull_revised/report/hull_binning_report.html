@@ -1,0 +1,636 @@
+<!DOCTYPE html><html><head><meta charset='utf-8'><style>
+@page { size: A4; margin: 16mm 15mm; }
+body { font-family: -apple-system, Helvetica, Arial, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1a1a1a; }
+h2 { break-after: avoid; page-break-after: avoid; font-size: 14pt; border-bottom: 1.5px solid #444; padding-bottom: 3px; margin-top: 22px; }
+h3 { font-size: 11.5pt; margin: 16px 0 4px; color: #123; break-after: avoid; }
+p { margin: 5px 0; } ul { margin: 4px 0 6px; padding-left: 20px; } li { margin: 2px 0; }
+code { font-family: Menlo, monospace; font-size: 9pt; background: #f2f2f2; padding: 0 3px; border-radius: 3px; }
+img { max-width: 100%; display: block; margin: 8px auto; break-inside: avoid; } h1 { font-size: 18pt; margin: 0 0 4px; } table { border-collapse: collapse; margin: 6px 0 8px; font-size: 9.5pt; break-inside: avoid; }
+th, td { border: 1px solid #bbb; padding: 3px 7px; text-align: left; vertical-align: top; }
+th { background: #eee; }
+hr { border: 0; border-top: 1px solid #ddd; margin: 14px 0; }
+</style></head><body><h1>Fit masks, spatial binning and shape-group scores</h1>
+<p>Experiments of 21/12/2026. Code, data and tables: <code>experiments/hull_revised/</code>.</p>
+<h2>1. Question and setup</h2>
+<p>The fit mask in use (the "hull") covers the evoked responses well at the top, but reaches far below them. This report
+tests three things:</p>
+<ul>
+<li><strong>Smaller masks:</strong> which smaller mask keeps the stimulus responses and drops the rest?</li>
+<li><strong>Binning:</strong> does averaging neighbouring pixels (2×2, 3×3, 4×4) make the scores more reliable?</li>
+<li><strong>Readout choice:</strong> which readout is best when the five shape groups count equally?</li>
+</ul>
+<p>Data: VSD trials of the 12 shapes, with blood-vessel alignment onto 201118a. Session 270618b is left out until its raw
+blank arrives. Readouts are trained on VGG16 block2 features and tested leave-one-stimulus-out. Every model score is
+shown next to its <strong>noise ceiling</strong>.</p>
+<h3>Terms used</h3>
+<ul>
+<li>
+<p><strong>Fit mask.</strong> The set of camera pixels the readout is trained and scored on. Pixels outside it are ignored. A
+    smaller mask leaves out pixels that carry no stimulus signal, so they can't dilute the scores.</p>
+</li>
+<li>
+<p><strong>Noise ceiling.</strong> The highest score a perfect model could reach, given the trial-to-trial noise in the data. It
+    comes from how consistent the measured responses are across repeated trials. A score should be read as a fraction of
+    its ceiling: 0.30 out of 0.35 is good, while 0.30 out of 0.90 is poor.</p>
+</li>
+<li>
+<p><strong>The four scores:</strong></p>
+<ul>
+<li>
+<p><em>Pixel r (trials):</em> per pixel, the correlation between measured and predicted values across all held-out trials,
+    averaged over pixels. It asks whether the model follows each pixel up and down from trial to trial.</p>
+</li>
+<li>
+<p><em>Trial r:</em> per trial, the spatial correlation between the measured and the predicted map.</p>
+</li>
+<li><em>Mean-map r:</em> the same correlation on the stimulus's average map, so most trial noise is averaged away.</li>
+<li><em>Pixel r (stimuli):</em> per pixel, the correlation across the 12 stimulus means. It asks whether the model knows
+    which stimulus drives this pixel more. It's the hardest score and the most specific to the stimulus.</li>
+</ul>
+</li>
+<li>
+<p><strong>Fair intercept.</strong> The model's own training-mean prediction is replaced by the measured training-mean map, for
+    every readout. All readouts then start from the same baseline, so differences between them come only from how they
+    use the image.</p>
+</li>
+<li>
+<p><strong>Readouts:</strong></p>
+<ul>
+<li><em>C+1:</em> one weight per feature channel, shared by all pixels, plus an intercept.</li>
+<li><em>Gain:</em> C+1 plus one gain per pixel.</li>
+<li><em>Pixel-wise:</em> separate channel weights for every pixel.</li>
+<li><em>Full linear map:</em> every pixel sees every feature at every position.</li>
+<li><em>Average map:</em> always predicts the mean training map and ignores the image. It's the "no image" baseline that a
+    model must beat.</li>
+</ul>
+</li>
+</ul>
+<h2>2. Candidate fit masks</h2>
+<h3>How each mask is built</h3>
+<ul>
+<li>
+<p><strong>Hull 0.80 (current).</strong> For each pixel: split the trials of each stimulus into odd and even halves, average each
+    half, and correlate the two halves across stimuli. Pixels with r ≥ 0.80 are kept, and the convex outline around
+    them is filled. This keeps pixels whose response is reproducible.</p>
+</li>
+<li>
+<p><strong>Hull 0.85 / 0.90.</strong> The same recipe with a stricter threshold. A higher threshold should leave out the weaker
+    pixels at the bottom.</p>
+</li>
+<li>
+<p><strong>Schira footprint + 8 px.</strong> Each stimulus image is mapped onto the camera with the Schira model (registration),
+    widened by 8 px for fixation jitter and trial-to-trial shifts, and combined over the 12 shapes. It covers only
+    where the model says the stimuli land. Its drawback: it builds Schira's errors into the mask.</p>
+</li>
+<li>
+<p><strong>Reliability, strength out.</strong> The hull's reliability, after removing each stimulus's overall response strength
+    (each map is fitted as a scaled copy of the average map, and the remainder is used). The idea was to keep pixels
+    where stimuli differ in <em>pattern</em>, not only in strength.</p>
+</li>
+<li>
+<p><strong>Activation mask.</strong> For each of the 12 shapes: the pixels where that shape's own mean response (odd trials,
+    smoothed 1.5 px) reaches 40% of its peak. These are combined over the shapes, keeping the largest connected region
+    with holes filled. It's a data-driven footprint: no Schira, and the fixation jitter is already in the trial averages.</p>
+</li>
+</ul>
+<p>All masks are then cut to the pixels the model can use: those inside the lookup table of the Schira registration.</p>
+<p><img alt="Candidate fit masks on the mean response of the 12 shapes (left) and on the hull's reliability map (right)." src="../results/masks_overview.png" /></p>
+<p><strong>Figure 1.</strong> Left: the mean response of the 12 shapes; red is response. Right: the reliability map the hull is
+built from. The hulls (blue, orange, green) and the strength-removed version (purple) all reach well below the
+response. The reliable band at the bottom is weak, partly a negative stripe. The activation mask (brown) and the Schira
+footprint (red) follow the response.</p>
+<p><img alt="Responses of the triangle, the circle contour 0.6 and the vertical bar, with each mask." src="../results/masks_responses.png" /></p>
+<p><strong>Figure 2.</strong> Each row is one stimulus's mean response; each column is one mask (black outline). The green dashed line
+is that stimulus's own Schira footprint. "Covers" is the share of the stimulus's strong response that falls inside the
+mask (see the next paragraph).</p>
+<p><strong>Coverage.</strong> For each shape, take its strong-response pixels (at least 50% of its peak) on the <em>even</em> trials. Coverage
+is the share of those pixels inside the mask. The activation mask is built from odd trials only, so its coverage is
+measured on trials it never saw.</p>
+<h3>Results</h3>
+<table>
+<thead>
+<tr>
+<th>mask</th>
+<th>pixels</th>
+<th>ceiling pixel r (trials)</th>
+<th>ceiling trial r</th>
+<th>ceiling mean-map r</th>
+<th>ceiling pixel r (stimuli)</th>
+<th>coverage mean</th>
+<th>coverage worst shape</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>hull 0.80 (current)</td>
+<td>3184</td>
+<td>0.29</td>
+<td>0.45</td>
+<td>0.93</td>
+<td>0.89</td>
+<td>94%</td>
+<td>78%</td>
+</tr>
+<tr>
+<td>hull 0.85</td>
+<td>2921</td>
+<td>0.31</td>
+<td>0.46</td>
+<td>0.94</td>
+<td>0.90</td>
+<td>93%</td>
+<td>75%</td>
+</tr>
+<tr>
+<td>hull 0.90</td>
+<td>2672</td>
+<td>0.31</td>
+<td>0.48</td>
+<td>0.94</td>
+<td>0.90</td>
+<td>91%</td>
+<td>70%</td>
+</tr>
+<tr>
+<td>Schira footprint + 8 px</td>
+<td>1700</td>
+<td><strong>0.41</strong></td>
+<td>0.46</td>
+<td>0.94</td>
+<td><strong>0.96</strong></td>
+<td>85%</td>
+<td>55%</td>
+</tr>
+<tr>
+<td>reliability, strength out</td>
+<td>3033</td>
+<td>0.30</td>
+<td>0.46</td>
+<td>0.93</td>
+<td>0.90</td>
+<td>94%</td>
+<td>77%</td>
+</tr>
+<tr>
+<td><strong>activation mask</strong></td>
+<td>2366</td>
+<td>0.35</td>
+<td>0.44</td>
+<td>0.93</td>
+<td>0.93</td>
+<td><strong>97%</strong></td>
+<td><strong>92%</strong></td>
+</tr>
+</tbody>
+</table>
+<p>The worst shape is the point 0.05 for every mask.</p>
+<ul>
+<li>
+<p><strong>A stricter hull shrinks it everywhere, not only at the bottom.</strong> At 0.90 it cuts the left end of the triangle and
+    of the vertical bar (vertical bar coverage 84%), yet still reaches well below the responses.</p>
+</li>
+<li>
+<p><strong>Removing overall strength doesn't help.</strong> Differences between stimuli stay "reliable" over about 70% of the field.
+    Each stimulus comes from different sessions, so session differences look like stimulus differences. The letters,
+    all recorded on one day (20/11, sessions a, c, d), four months after the shapes, dominate the variation across stimuli.</p>
+</li>
+<li>
+<p><strong>The Schira footprint has the best ceilings but misses response:</strong> the left end of the vertical bar, parts of the
+    larger shapes, and almost half of the point 0.05.</p>
+</li>
+<li>
+<p><strong>The activation mask fits the responses best.</strong> It's 26% smaller than the hull, keeps at least 92% of every
+    shape's strong response, and raises the pixel-r ceiling from 0.29 to 0.35.</p>
+</li>
+<li>
+<p><strong>Caveat:</strong> the activation mask is defined from the same 12 shapes that are scored (odd trials). So in
+    leave-one-stimulus-out, the held-out shape's own response helps define the mask. The current hull has the same
+    issue: it uses all 19 stimuli.</p>
+</li>
+</ul>
+<h2>3. Does fitting on a smaller mask make a readout better?</h2>
+<p><strong>Shared pixels.</strong> Scores computed on different pixel sets can't be compared, so each readout was fitted twice (on the
+hull and on the activation mask). Both fits were then scored on the 2122 pixels that are in both masks.</p>
+<table>
+<thead>
+<tr>
+<th>readout</th>
+<th>fitted on</th>
+<th>pixel r (trials)</th>
+<th>trial r</th>
+<th>mean-map r</th>
+<th>pixel r (stimuli)</th>
+<th>mean-map r, 5 groups</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C+1</td>
+<td>hull 0.80</td>
+<td>0.13</td>
+<td>0.32</td>
+<td>0.66</td>
+<td>0.08</td>
+<td>0.64</td>
+</tr>
+<tr>
+<td>C+1</td>
+<td>activation</td>
+<td>0.12</td>
+<td>0.32</td>
+<td>0.67</td>
+<td>0.06</td>
+<td>0.63</td>
+</tr>
+<tr>
+<td>gain</td>
+<td>hull 0.80</td>
+<td>0.07</td>
+<td>0.34</td>
+<td>0.72</td>
+<td>0.00</td>
+<td>0.67</td>
+</tr>
+<tr>
+<td>gain</td>
+<td>activation</td>
+<td>0.08</td>
+<td>0.34</td>
+<td>0.71</td>
+<td>0.02</td>
+<td>0.67</td>
+</tr>
+<tr>
+<td>full linear map</td>
+<td>hull 0.80</td>
+<td>0.16</td>
+<td>0.25</td>
+<td>0.57</td>
+<td>0.28</td>
+<td>0.53</td>
+</tr>
+<tr>
+<td>full linear map</td>
+<td>activation</td>
+<td>0.16</td>
+<td>0.25</td>
+<td>0.57</td>
+<td>0.28</td>
+<td>0.53</td>
+</tr>
+<tr>
+<td>pixel-wise</td>
+<td>hull 0.80</td>
+<td>0.08</td>
+<td>0.22</td>
+<td>0.47</td>
+<td>−0.01</td>
+<td>0.37</td>
+</tr>
+<tr>
+<td>pixel-wise</td>
+<td>activation</td>
+<td>0.08</td>
+<td>0.22</td>
+<td>0.48</td>
+<td>−0.01</td>
+<td>0.39</td>
+</tr>
+<tr>
+<td>average map (no image)</td>
+<td></td>
+<td>−0.32</td>
+<td>0.30</td>
+<td>0.64</td>
+<td>−0.79</td>
+<td>0.52</td>
+</tr>
+<tr>
+<td><strong>noise ceiling</strong></td>
+<td></td>
+<td>0.37</td>
+<td>0.46</td>
+<td>0.93</td>
+<td>0.94</td>
+<td>0.94</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>
+<p><strong>The fit mask hardly matters for the fit.</strong> The full linear map gives identical scores, because it fits each
+    pixel on its own, so the other pixels in the mask don't affect it. C+1 and gain share their channel weights across
+    pixels, but fitting them on fewer pixels changes the scores by at most 0.02.</p>
+</li>
+<li>
+<p><strong>So the mask is mainly a choice of where to score.</strong> The higher scores on the activation mask (Section 4) come
+    from leaving out noise-only pixels, not from a better model.</p>
+</li>
+</ul>
+<h2>4. Spatial binning (2×2, 3×3, 4×4)</h2>
+<p><strong>What binning does.</strong> Binning averages the measured data and the predictions within non-overlapping k×k blocks of
+pixels, then scores the blocks instead of single pixels. A block is kept if at least half of its pixels are in the
+mask. Nothing is refitted.</p>
+<p><strong>Why it can help.</strong> Averaging k×k pixels cancels the noise that differs from pixel to pixel, which should raise the
+noise ceiling and make per-pixel scores less noisy. It can't remove noise that neighbouring pixels share, such as
+vessel pulsation, heartbeat or breathing.</p>
+<p><img alt="Binning of one trial and of the trial mean of the triangle." src="fig_binning.png" /></p>
+<p><strong>Figure 3.</strong> The triangle inside the activation mask: one trial (top) and the mean of its 97 trials (bottom), at 1×1,
+2×2 and 4×4. The single trial is dominated by streaks along the vessels. That noise is shared by neighbouring pixels,
+so binning smooths the picture but can't average it away.</p>
+<p><strong>Scores, all trials weighted equally, 1×1 → 4×4:</strong></p>
+<table>
+<thead>
+<tr>
+<th>readout</th>
+<th>mask</th>
+<th>pixel r (trials)</th>
+<th>trial r</th>
+<th>mean-map r</th>
+<th>pixel r (stimuli)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>gain</td>
+<td>hull</td>
+<td>0.02 → 0.03</td>
+<td><strong>0.36 → 0.45</strong></td>
+<td><strong>0.78 → 0.83</strong></td>
+<td>−0.17 → −0.14</td>
+</tr>
+<tr>
+<td>C+1</td>
+<td>hull</td>
+<td>0.06 → 0.07</td>
+<td>0.35 → 0.44</td>
+<td>0.73 → 0.79</td>
+<td>−0.10 → −0.07</td>
+</tr>
+<tr>
+<td>full linear map</td>
+<td>hull</td>
+<td>0.11 → 0.14</td>
+<td>0.28 → 0.37</td>
+<td>0.65 → 0.72</td>
+<td><strong>0.22 → 0.28</strong></td>
+</tr>
+<tr>
+<td>pixel-wise</td>
+<td>hull</td>
+<td>0.03 → 0.04</td>
+<td>0.24 → 0.37</td>
+<td>0.54 → 0.69</td>
+<td>−0.12 → −0.12</td>
+</tr>
+<tr>
+<td>average map</td>
+<td>hull</td>
+<td>−0.26 → −0.29</td>
+<td>0.35 → 0.42</td>
+<td>0.74 → 0.78</td>
+<td>−0.74 → −0.73</td>
+</tr>
+<tr>
+<td><strong>noise ceiling</strong></td>
+<td>hull</td>
+<td>0.29 → 0.33</td>
+<td>0.45 → 0.53</td>
+<td>0.93 → 0.96</td>
+<td>0.89 → 0.92</td>
+</tr>
+<tr>
+<td>gain</td>
+<td>activation</td>
+<td>0.07 → 0.09</td>
+<td><strong>0.33 → 0.39</strong></td>
+<td><strong>0.71 → 0.75</strong></td>
+<td>−0.01 → 0.02</td>
+</tr>
+<tr>
+<td>C+1</td>
+<td>activation</td>
+<td>0.11 → 0.14</td>
+<td>0.32 → 0.38</td>
+<td>0.67 → 0.71</td>
+<td>0.05 → 0.09</td>
+</tr>
+<tr>
+<td>full linear map</td>
+<td>activation</td>
+<td><strong>0.14 → 0.17</strong></td>
+<td>0.25 → 0.30</td>
+<td>0.56 → 0.61</td>
+<td><strong>0.25 → 0.27</strong></td>
+</tr>
+<tr>
+<td>pixel-wise</td>
+<td>activation</td>
+<td>0.07 → 0.10</td>
+<td>0.22 → 0.32</td>
+<td>0.48 → 0.60</td>
+<td>−0.03 → 0.00</td>
+</tr>
+<tr>
+<td>average map</td>
+<td>activation</td>
+<td>−0.31 → −0.34</td>
+<td>0.30 → 0.34</td>
+<td>0.64 → 0.65</td>
+<td>−0.79 → −0.80</td>
+</tr>
+<tr>
+<td><strong>noise ceiling</strong></td>
+<td>activation</td>
+<td>0.35 → 0.39</td>
+<td>0.44 → 0.51</td>
+<td>0.93 → 0.95</td>
+<td>0.93 → 0.94</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>
+<p><strong>Binning raises the ceiling only a little:</strong> the pixel-r ceiling goes 0.29 → 0.33 (hull) and 0.35 → 0.39
+    (activation), even though 4×4 averages 16 pixels. Most of the noise is shared by neighbours (Figure 3).</p>
+</li>
+<li>
+<p><strong>Every readout rises by about the same small amount,</strong> so their order doesn't change. Pixel-wise gains most on the
+    spatial scores, because averaging smooths its speckled maps.</p>
+</li>
+<li>
+<p><strong>The mask matters more than the binning:</strong> C+1's pixel r on the activation mask unbinned (0.11) is already above
+    the hull at 4×4 (0.07).</p>
+</li>
+</ul>
+<h2>5. Mean of the five shape groups</h2>
+<p><strong>What it does.</strong> Nine of the 12 shapes are round, so trial-weighted scores mostly measure the round shapes. Here the
+shapes are split into five groups: points (black 0.05, black 0.1, white 0.1), circles (the six larger contours and
+filled discs), triangle, vertical bar and horizontal bar. Each score is averaged within a group, then the five group
+means are averaged.</p>
+<p><strong>Why it helps.</strong> Each shape type counts equally, so a model can't win just by predicting round blobs. That's
+exactly what the average map does well. Only trial r and mean-map r are defined per stimulus, so only those two are
+balanced.</p>
+<p><strong>Balanced scores, 1×1 → 4×4:</strong></p>
+<table>
+<thead>
+<tr>
+<th>readout</th>
+<th>mean-map r, hull</th>
+<th>mean-map r, activation</th>
+<th>trial r, hull</th>
+<th>trial r, activation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>gain</td>
+<td><strong>0.74 → 0.79</strong></td>
+<td><strong>0.66 → 0.70</strong></td>
+<td><strong>0.34 → 0.43</strong></td>
+<td><strong>0.31 → 0.37</strong></td>
+</tr>
+<tr>
+<td>C+1</td>
+<td>0.72 → 0.77</td>
+<td>0.63 → 0.67</td>
+<td>0.33 → 0.42</td>
+<td>0.29 → 0.36</td>
+</tr>
+<tr>
+<td>full linear map</td>
+<td>0.66 → 0.71</td>
+<td>0.53 → 0.56</td>
+<td>0.29 → 0.37</td>
+<td>0.24 → 0.29</td>
+</tr>
+<tr>
+<td>pixel-wise</td>
+<td>0.45 → 0.64</td>
+<td>0.39 → 0.52</td>
+<td>0.20 → 0.34</td>
+<td>0.18 → 0.27</td>
+</tr>
+<tr>
+<td>average map (no image)</td>
+<td>0.68 → 0.71</td>
+<td>0.52 → 0.52</td>
+<td>0.31 → 0.38</td>
+<td>0.24 → 0.28</td>
+</tr>
+<tr>
+<td><strong>noise ceiling</strong></td>
+<td>0.94 → 0.96</td>
+<td>0.93 → 0.95</td>
+<td>0.44 → 0.53</td>
+<td>0.43 → 0.50</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Per group, mean-map r (hull, unbinned):</strong></p>
+<table>
+<thead>
+<tr>
+<th>readout</th>
+<th>points</th>
+<th>circles</th>
+<th>triangle</th>
+<th>vertical bar</th>
+<th>horizontal bar</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>gain</td>
+<td><strong>0.77</strong></td>
+<td><strong>0.82</strong></td>
+<td>0.82</td>
+<td><strong>0.71</strong></td>
+<td>0.59</td>
+</tr>
+<tr>
+<td>C+1</td>
+<td>0.68</td>
+<td>0.76</td>
+<td>0.79</td>
+<td>0.68</td>
+<td>0.67</td>
+</tr>
+<tr>
+<td>full linear map</td>
+<td>0.62</td>
+<td>0.65</td>
+<td><strong>0.84</strong></td>
+<td>0.51</td>
+<td><strong>0.69</strong></td>
+</tr>
+<tr>
+<td>pixel-wise</td>
+<td>0.65</td>
+<td>0.58</td>
+<td>0.12</td>
+<td>0.31</td>
+<td>0.59</td>
+</tr>
+<tr>
+<td>average map</td>
+<td>0.70</td>
+<td>0.82</td>
+<td>0.73</td>
+<td>0.53</td>
+<td>0.64</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>
+<p><strong>Gain is the best readout when the groups count equally,</strong> on both masks: 0.79 at 4×4 on the hull (C+1 0.77,
+    average map 0.71), and 0.70 on the activation mask (C+1 0.67, average map 0.52).</p>
+</li>
+<li>
+<p><strong>The groups disagree:</strong> gain leads on points, circles and the vertical bar. The full linear map leads on the
+    triangle and the horizontal bar, which is gain's weakest group.</p>
+</li>
+<li>
+<p><strong>On the activation mask the average map drops sharply</strong> (0.52 vs 0.68). It loses the shared response outside
+    the responding area, which it got for free. So the models' lead over "no image" is clearer there: unbinned,
+    gain is 0.14 above it (vs 0.06 on the hull) and C+1 0.11 (vs 0.04).</p>
+</li>
+</ul>
+<h2>6. Summary and proposal</h2>
+<p><strong>Mask: use the activation mask as the scoring region.</strong></p>
+<ul>
+<li>It covers at least 92% of every shape's response on held-out trials.</li>
+<li>It raises the pixel-r ceiling from 0.29 to 0.35.</li>
+<li>It no longer rewards the "no image" baseline for the shared response far from the stimuli.</li>
+<li>Fitting on it costs nothing, since the fits are the same on shared pixels, and it's faster.</li>
+<li>Keep the hull results alongside for continuity.</li>
+<li>Before it becomes the pipeline default, build it from data that are never scored, to remove the circularity: for
+    example, from the training stimuli of each fold only.</li>
+</ul>
+<p><strong>Binning: report 4×4 for the per-pixel scores and maps, but don't count on it.</strong> It makes per-pixel maps smoother and
+raises scores and ceilings a little (by 0.03–0.05), but it doesn't change which model is better. The main noise is
+shared by neighbouring pixels.</p>
+<p><strong>Scores: report the five-group balanced scores as the headline,</strong> each next to its ceiling and the average-map
+baseline. Trial-weighted scores mostly measure the round shapes.</p>
+<p><strong>Readout:</strong></p>
+<ul>
+<li>
+<p><strong>Gain is the best overall model</strong> on the balanced scores, on both masks. On the activation mask at 4×4 it reaches
+    mean-map r 0.70 out of a ceiling of 0.95, against 0.52 for the no-image baseline. That's its largest lead over the
+    baseline in any setting.</p>
+</li>
+<li>
+<p><strong>But gain mostly predicts the response shape shared by all stimuli.</strong> On the per-pixel scores it's among the
+    weakest models (pixel r across stimuli −0.14 on the hull, 0.02 on the activation mask).</p>
+</li>
+<li>
+<p><strong>The full linear map is the only readout that captures what differs between stimuli pixel by pixel:</strong> pixel r
+    across stimuli 0.27–0.28, out of a ceiling of about 0.93. It also leads on the triangle and the horizontal bar.</p>
+</li>
+<li>
+<p><strong>Proposal:</strong> keep gain as the main model, and keep the full linear map as the stimulus-specific check. Both should
+    be shown against their ceilings. A next step could be a readout that
+    combines gain's shared-weight backbone with a per-pixel part limited to the activation mask.</p>
+</li>
+</ul></body></html>
